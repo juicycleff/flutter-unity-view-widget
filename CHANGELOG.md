@@ -1,4 +1,13 @@
-## 2022.3.0 (master branch only)
+## 2022.3.1
+
+This is the first pub.dev release since 2022.2.1. It includes everything listed under 2022.3.0 and 2022.2.2 below, which were only tagged on GitHub.
+
+* [iOS] Only forward memory warnings to Unity if it can handle them, to avoid an `unrecognized selector` crash. [#1057](https://github.com/juicycleff/flutter-unity-view-widget/pull/1057)
+
+**Note:**  
+> This version doesn't support Unity 6 on Android. Check [this github issue](https://github.com/juicycleff/flutter-unity-view-widget/issues/967) for your options.
+
+## 2022.3.0 (GitHub only)
 * [Web] Switch to `package:web` to support WebAssembly (WASM).
 * Updates minimum supported SDK version to Flutter 3.16/Dart 3.2.
 * Fix lint warnings to improve static analysis.
@@ -7,7 +16,7 @@
 **Note:**  
 > This release is unrelated to an old version `2022.3.0-alpha1`, which was based on the `feat/global_unity_controller` git branch.
 
-## 2022.2.2 (master branch only)
+## 2022.2.2 (GitHub only)
 * [Android] Fix touch detection when using Unity's New Input System. [#938](https://github.com/juicycleff/flutter-unity-view-widget/pull/938)
 * [Android] Workaround for mUnityplayer error in Unity plugins using the AndroidJavaProxy. [#908](https://github.com/juicycleff/flutter-unity-view-widget/pull/908)
 * [Android] Add namespace for Android gradle plugin (AGP) 8 compatibility.

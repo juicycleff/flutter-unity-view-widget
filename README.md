@@ -58,7 +58,7 @@ This plugin requires Flutter >= 3.16.0.
 First depend on the library by adding this to your packages `pubspec.yaml`:
 ```yaml
 dependencies:
-  flutter_unity_widget: ^2022.2.1 # use the latest compatible version
+  flutter_unity_widget: ^2022.3.1 # use the latest compatible version
 ```
 
 Now inside your Dart code you can import it.
