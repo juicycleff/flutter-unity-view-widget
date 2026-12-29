@@ -12,8 +12,10 @@ import UnityFramework
 class FLTUnityView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
-        if (!self.bounds.isEmpty) {
-            GetUnityPlayerUtils().ufw?.appController()?.rootView.frame = self.bounds
+        // With more than one widget only the one that holds the Unity view may resize it.
+        let unityView = GetUnityPlayerUtils().ufw?.appController()?.rootView
+        if (!self.bounds.isEmpty && unityView?.superview == self) {
+            unityView?.frame = self.bounds
         }
     }
 }

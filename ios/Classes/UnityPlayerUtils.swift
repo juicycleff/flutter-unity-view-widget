@@ -78,14 +78,36 @@ var sharedApplication: UIApplication?
     private var _isUnityPaused = false
     private var _isUnityReady = false
     private var _isUnityLoaded = false
+    private var _isCreating = false
+    private var _isUnloading = false
+    private var _isListeningToAppState = false
+    // Counts unloads, so that a timer of an earlier one can be told apart.
+    private var _unloadCount = 0
+    // Unity can't be unloaded while it is starting.
+    private var _unloadWhenCreated = false
+    private var _createCallbacks: [(_ error: String?) -> Void] = []
 
-    func initUnity() {
+    // How long to wait for `UnityReady`. Exports made with an older unitypackage never post it.
+    private let unityReadyTimeout = DispatchTimeInterval.milliseconds(100)
+
+    // How long a new widget waits for an unload that is still running.
+    private let unloadTimeout = DispatchTimeInterval.seconds(10)
+
+    private let _eventLock = NSLock()
+    private var _events: [() -> Void] = []
+
+    /// Returns an error message if Unity could not be started
+    func initUnity() -> String? {
         if (self.unityIsInitiallized()) {
             self.ufw?.showUnityWindow()
-            return
+            return nil
         }
 
         self.ufw = UnityFrameworkLoad()
+        if self.ufw == nil {
+            return "UnityFramework.framework could not be loaded. " +
+                "Check that it is embedded in the Runner target."
+        }
 
         self.ufw?.setDataBundleId("com.unity3d.framework")
 
@@ -99,6 +121,7 @@ var sharedApplication: UIApplication?
             self.ufw?.appController()?.window?.windowLevel = UIWindow.Level(UIWindow.Level.normal.rawValue - 1)
         }
         _isUnityLoaded = true
+        return nil
     }
 
     // check if unity is initiallized
@@ -110,39 +133,97 @@ var sharedApplication: UIApplication?
         return false
     }
 
-    // Create new unity player
-    func createPlayer(completed: @escaping (_ view: UIView?) -> Void) {
-        if self.unityIsInitiallized() && self._isUnityReady {
-            completed(controller?.rootView)
+    /// Starts Unity if it is not running yet. `completed` is called on the main thread,
+    /// exactly once, with an error message if Unity could not be started.
+    func createPlayer(completed: @escaping (_ error: String?) -> Void) {
+        _unloadWhenCreated = false
+        if isUnityReady() {
+            completed(nil)
             return
         }
 
-        NotificationCenter.default.addObserver(forName: NSNotification.Name("UnityReady"), object: nil, queue: OperationQueue.main, using: { note in
-            self._isUnityReady = true
-            completed(controller?.rootView)
-        })
+        _createCallbacks.append(completed)
+        if _isCreating {
+            return
+        }
+        _isCreating = true
 
-        DispatchQueue.main.async {
-//            if (sharedApplication == nil) {
-//                sharedApplication = UIApplication.shared
-//            }
-
-            // Always keep Flutter window on top
-//            let flutterUIWindow = sharedApplication?.keyWindow
-//            flutterUIWindow?.windowLevel = UIWindow.Level(UIWindow.Level.normal.rawValue + 1) // Always keep Flutter window in top
-//            sharedApplication?.keyWindow?.windowLevel = UIWindow.Level(UIWindow.Level.normal.rawValue + 1)
-
-            self.initUnity()
-
-            unity_warmed_up = true
-            self._isUnityReady = true
-            self._isUnityLoaded = true
-
-            self.listenAppState()
-
-            completed(controller?.rootView)
+        if _isUnloading {
+            // unityDidUnload starts Unity again, this is only for when it never comes.
+            // Unity can't be used in that case, it would still unload later on.
+            let unloadCount = _unloadCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + unloadTimeout) {
+                if self._isUnloading && self._isCreating && self._unloadCount == unloadCount {
+                    self.finishCreating(error: "The previous Unity player did not finish unloading.")
+                }
+            }
+            return
         }
 
+        DispatchQueue.main.async {
+            self.startUnity()
+        }
+    }
+
+    private func startUnity() {
+        // Development builds return from runEmbedded before Unity has started. Using Unity before
+        // that is not safe, so wait for the `UnityReady` notification that XCodePostBuild.cs adds.
+        var unityStarted = false
+        var initReturned = false
+        var finished = false
+        var observer: NSObjectProtocol?
+
+        let finish: (_ error: String?) -> Void = { error in
+            if finished {
+                return
+            }
+            finished = true
+            if let observer = observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            self.finishCreating(error: error)
+        }
+
+        observer = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("UnityReady"), object: nil, queue: nil, using: { _ in
+                unityStarted = true
+                if initReturned {
+                    finish(nil)
+                }
+            })
+
+        let error = self.initUnity()
+        initReturned = true
+
+        if error != nil || unityStarted {
+            finish(error)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + unityReadyTimeout) {
+                finish(nil)
+            }
+        }
+    }
+
+    private func finishCreating(error: String?) {
+        _isCreating = false
+        if error == nil {
+            unity_warmed_up = true
+            _isUnityReady = true
+            _isUnityLoaded = true
+            _isUnityPaused = false
+            listenAppState()
+        }
+
+        let callbacks = _createCallbacks
+        _createCallbacks.removeAll()
+        for callback in callbacks {
+            callback(error)
+        }
+
+        if _unloadWhenCreated {
+            _unloadWhenCreated = false
+            unload()
+        }
     }
 
     func registerUnityListener() {
@@ -163,6 +244,22 @@ var sharedApplication: UIApplication?
         self.ufw = nil
         self._isUnityReady = false
         self._isUnityLoaded = false
+        self._isUnityPaused = false
+
+        runOnMainThread {
+            for c in globalControllers {
+                c.handleUnloaded()
+            }
+        }
+
+        if _isUnloading {
+            _isUnloading = false
+            if _isCreating {
+                DispatchQueue.main.async {
+                    self.startUnity()
+                }
+            }
+        }
     }
 
     @objc func handleAppStateDidChange(notification: Notification?) {
@@ -199,6 +296,12 @@ var sharedApplication: UIApplication?
 
     // Listener for app lifecycle eventa
     func listenAppState() {
+        // Unity can be created again after an unload, don't forward every event twice.
+        if _isListeningToAppState {
+            return
+        }
+        _isListeningToAppState = true
+
         for name in [
             UIApplication.didBecomeActiveNotification,
             UIApplication.didEnterBackgroundNotification,
@@ -216,23 +319,50 @@ var sharedApplication: UIApplication?
     }
     // Pause unity player
     func pause() {
+        if !isUnityReady() {
+            return
+        }
         self.ufw?.pause(true)
         self._isUnityPaused = true
     }
 
     // Resume unity player
     func resume() {
+        if !isUnityReady() {
+            return
+        }
         self.ufw?.pause(false)
         self._isUnityPaused = false
     }
 
     // Unoad unity player
     func unload() {
+        if _isCreating {
+            _unloadWhenCreated = true
+            return
+        }
+        if !isUnityReady() {
+            return
+        }
+
+        resume()
+        // unityDidUnload may be called before or after unloadApplication returns.
+        _unloadCount += 1
+        _isUnloading = true
         self.ufw?.unloadApplication()
     }
 
+    func isUnityReady() -> Bool {
+        return unityIsInitiallized() && _isUnityReady && !_isUnloading
+    }
+
     func isUnityLoaded() -> Bool {
-        return _isUnityLoaded
+        return _isUnityLoaded && !_isUnloading
+    }
+
+    /// Also true when Unity is still starting, and will be unloaded after that.
+    func isUnityUnloading() -> Bool {
+        return _isUnloading || _unloadWhenCreated
     }
 
     func isUnityPaused() -> Bool {
@@ -247,8 +377,35 @@ var sharedApplication: UIApplication?
 
     // Post message to unity
     func postMessageToUnity(gameObject: String?, unityMethodName: String?, unityMessage: String?) {
-        if self.unityIsInitiallized() {
+        if self.unityIsInitiallized() && !_isUnloading {
             self.ufw?.sendMessageToGO(withName: gameObject, functionName: unityMethodName, message: unityMessage)
+        }
+    }
+
+    /// Unity scripts can call us from any thread, Flutter channels only work on the main thread.
+    /// The blocks run in the order of these calls, also when they come from different threads.
+    private func runOnMainThread(_ block: @escaping () -> Void) {
+        _eventLock.lock()
+        _events.append(block)
+        _eventLock.unlock()
+
+        if Thread.isMainThread {
+            runEvents()
+        } else {
+            DispatchQueue.main.async(execute: runEvents)
+        }
+    }
+
+    private func runEvents() {
+        while true {
+            _eventLock.lock()
+            let event = _events.isEmpty ? nil : _events.removeFirst()
+            _eventLock.unlock()
+
+            guard let event = event else {
+                return
+            }
+            event()
         }
     }
 
@@ -256,33 +413,28 @@ var sharedApplication: UIApplication?
     /// the controller handler methods
     @objc
     func unityMessageHandlers(_ message: UnsafePointer<Int8>?) {
-        for c in globalControllers {
-            if let strMsg = message {
-                c.handleMessage(message: String(utf8String: strMsg) ?? "")
-            } else {
-                c.handleMessage(message: "")
+        // Copy the text now, the pointer is only valid during this call.
+        let text = message.map { String(cString: $0) } ?? ""
+        runOnMainThread {
+            for c in globalControllers {
+                c.handleMessage(message: text)
             }
         }
     }
 
+    /// The generated Xcode code declares the last 3 parameters as pointers, but Unity passes plain values.
+    /// A scene with build index 0 therefore arrives as nil, and only the low bits of each value are defined.
     func unitySceneLoadedHandlers(name: UnsafePointer<Int8>?, buildIndex: UnsafePointer<Int32>?, isLoaded: UnsafePointer<Bool>?, isValid: UnsafePointer<Bool>?) {
-        if let sceneName = name,
-           let bIndex = buildIndex,
-           let loaded = isLoaded,
-           let valid = isValid {
+        let info: Dictionary<String, Any> = [
+            "name": name.map { String(cString: $0) } ?? "",
+            "buildIndex": Int(Int32(truncatingIfNeeded: Int(bitPattern: buildIndex))),
+            "isLoaded": UInt8(truncatingIfNeeded: Int(bitPattern: isLoaded)) != 0,
+            "isValid": UInt8(truncatingIfNeeded: Int(bitPattern: isValid)) != 0,
+        ]
 
-            let loadedVal = Bool((Int(bitPattern: loaded) != 0))
-            let validVal = Bool((Int(bitPattern: valid) != 0))
-
-            let addObject: Dictionary<String, Any> = [
-                "name": String(utf8String: sceneName) ?? "",
-                "buildIndex": Int(bitPattern: bIndex),
-                "isLoaded": loadedVal,
-                "isValid": validVal,
-            ]
-
+        runOnMainThread {
             for c in globalControllers {
-                c.handleSceneChangeEvent(info: addObject)
+                c.handleSceneChangeEvent(info: info)
             }
         }
     }

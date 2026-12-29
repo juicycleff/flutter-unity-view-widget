@@ -26,3 +26,7 @@ typedef UnityMessageCallback = void Function(dynamic handler);
 typedef UnitySceneChangeCallback = void Function(SceneLoaded? message);
 
 typedef UnityUnloadCallback = void Function();
+
+typedef UnityErrorCallback = void Function(UnityError error);
+
+typedef UnityProgressCallback = void Function(double progress);

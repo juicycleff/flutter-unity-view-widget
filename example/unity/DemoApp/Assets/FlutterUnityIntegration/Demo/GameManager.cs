@@ -28,9 +28,12 @@ public class GameManager : MonoBehaviour
                 Time.timeScale = 1;
                 break;
             case "unload":
+                // Unity doesn't tell scripts about an unload on web.
+                FlutterMessageBatcher.Flush();
                 Application.Unload();
                 break;
             case "quit":
+                FlutterMessageBatcher.Flush();
                 Application.Quit();
                 break;
         }

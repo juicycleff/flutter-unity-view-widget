@@ -11,6 +11,7 @@ import 'package:stream_transform/stream_transform.dart';
 import '../helpers/events.dart';
 import '../helpers/misc.dart';
 import '../helpers/types.dart';
+import '../helpers/unity_batch.dart';
 import 'unity_widget_platform.dart';
 import 'windows_unity_widget_view.dart';
 
@@ -61,11 +62,26 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
   /// Dispose of the native resources.
   @override
   Future<void> dispose({int? unityId}) async {
+    final channel = _channels[unityId];
+    if (channel == null) return;
+
     try {
-      if (unityId != null) await channel(unityId).invokeMethod('unity#dispose');
+      await channel.invokeMethod('unity#dispose');
     } catch (e) {
       // ignore
+    } finally {
+      channel.setMethodCallHandler(null);
+      _channels.remove(unityId);
     }
+  }
+
+  Future<T?> _invoke<T>(int unityId, String method, [dynamic arguments]) {
+    final channel = _channels[unityId];
+    if (channel == null) {
+      throw MissingPluginException(
+          'Could not call $method, Unity widget $unityId is disposed');
+    }
+    return channel.invokeMethod<T>(method, arguments);
   }
 
   // The controller we need to broadcast the different events coming
@@ -83,7 +99,9 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
   Future<dynamic> _handleMethodCall(MethodCall call, int unityId) async {
     switch (call.method) {
       case "events#onUnityMessage":
-        _unityStreamController.add(UnityMessageEvent(unityId, call.arguments));
+        for (final message in unpackUnityMessage(call.arguments)) {
+          _unityStreamController.add(UnityMessageEvent(unityId, message));
+        }
         break;
       case "events#onUnityUnloaded":
         _unityStreamController.add(UnityLoadedEvent(unityId));
@@ -95,6 +113,13 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
       case "events#onUnityCreated":
         _unityStreamController.add(UnityCreatedEvent(unityId));
         break;
+      case "events#onUnityError":
+        _unityStreamController
+            .add(UnityErrorEvent(unityId, UnityError.fromMap(call.arguments)));
+        break;
+      case "events#onViewReattached":
+        // The Unity view moved to this widget, there is nothing to do in Dart.
+        break;
       default:
         throw UnimplementedError("Unimplemented ${call.method} method");
     }
@@ -102,27 +127,27 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
 
   @override
   Future<bool?> isPaused({required int unityId}) async {
-    return await channel(unityId).invokeMethod('unity#isPaused');
+    return await _invoke(unityId, 'unity#isPaused');
   }
 
   @override
   Future<bool?> isReady({required int unityId}) async {
-    return await channel(unityId).invokeMethod('unity#isReady');
+    return await _invoke(unityId, 'unity#isReady');
   }
 
   @override
   Future<bool?> isLoaded({required int unityId}) async {
-    return await channel(unityId).invokeMethod('unity#isLoaded');
+    return await _invoke(unityId, 'unity#isLoaded');
   }
 
   @override
   Future<bool?> inBackground({required int unityId}) async {
-    return await channel(unityId).invokeMethod('unity#inBackground');
+    return await _invoke(unityId, 'unity#inBackground');
   }
 
   @override
   Future<bool?> createUnityPlayer({required int unityId}) async {
-    return await channel(unityId).invokeMethod('unity#createPlayer');
+    return await _invoke(unityId, 'unity#createPlayer');
   }
 
   @override
@@ -143,6 +168,11 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
   @override
   Stream<UnitySceneLoadedEvent> onUnitySceneLoaded({required int unityId}) {
     return _events(unityId).whereType<UnitySceneLoadedEvent>();
+  }
+
+  @override
+  Stream<UnityErrorEvent> onUnityError({required int unityId}) {
+    return _events(unityId).whereType<UnityErrorEvent>();
   }
 
   @override
@@ -252,7 +282,7 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
     required String methodName,
     required String message,
   }) async {
-    await channel(unityId).invokeMethod('unity#postMessage', <String, dynamic>{
+    await _invoke(unityId, 'unity#postMessage', <String, dynamic>{
       'gameObject': gameObject,
       'methodName': methodName,
       'message': message,
@@ -266,7 +296,7 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
     required String methodName,
     required Map message,
   }) async {
-    await channel(unityId).invokeMethod('unity#postMessage', <String, dynamic>{
+    await _invoke(unityId, 'unity#postMessage', <String, dynamic>{
       'gameObject': gameObject,
       'methodName': methodName,
       'message': json.encode(message),
@@ -274,27 +304,38 @@ class MethodChannelUnityWidget extends UnityWidgetPlatform {
   }
 
   @override
+  Future<void> postMessages({
+    required int unityId,
+    required List<UnityMessage> messages,
+  }) async {
+    if (messages.isEmpty) return;
+    await _invoke(unityId, 'unity#postMessages', [
+      for (final message in messages) message.toMap(),
+    ]);
+  }
+
+  @override
   Future<void> pausePlayer({required int unityId}) async {
-    await channel(unityId).invokeMethod('unity#pausePlayer');
+    await _invoke(unityId, 'unity#pausePlayer');
   }
 
   @override
   Future<void> resumePlayer({required int unityId}) async {
-    await channel(unityId).invokeMethod('unity#resumePlayer');
+    await _invoke(unityId, 'unity#resumePlayer');
   }
 
   @override
   Future<void> openInNativeProcess({required int unityId}) async {
-    await channel(unityId).invokeMethod('unity#openInNativeProcess');
+    await _invoke(unityId, 'unity#openInNativeProcess');
   }
 
   @override
   Future<void> unloadPlayer({required int unityId}) async {
-    await channel(unityId).invokeMethod('unity#unloadPlayer');
+    await _invoke(unityId, 'unity#unloadPlayer');
   }
 
   @override
   Future<void> quitPlayer({required int unityId}) async {
-    await channel(unityId).invokeMethod('unity#quitPlayer');
+    await _invoke(unityId, 'unity#quitPlayer');
   }
 }

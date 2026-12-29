@@ -1,3 +1,49 @@
+## Unreleased
+
+**New**
+* Add `onUnityError` to `UnityWidget`. You now get told when Unity can't be started, where you used to get a blank widget.
+* [Web] `onUnityError` also reports a missing export and failed downloads. `create()` returns `false` when that happens, and you can call it again to retry.
+* [Web] Add `onUnityProgress` to `UnityWidget`, so you can show your own loading indicator.
+* Add `controller.callMethod()`, which calls C# methods that have the new `[FlutterMethod]` attribute. Unity converts the argument to the type of your parameter, and logs what went wrong if there's no such object or method.
+* Messages that you send with the new `FlutterMessageBatcher` in Unity arrive in one go, and still reach `onUnityMessage` one by one.
+* Add `controller.postMessages()` to send a list of messages with a single call to native code.
+* Add `UnityMessageBatcher`, which collects messages and sends them once per frame. No changes are needed in your Unity project.
+* [Android] The same plugin code now targets Unity 2019.4 up to Unity 6. The Unity 6 part hasn't been tested on a device yet, please report how it goes in [#967](https://github.com/juicycleff/flutter-unity-view-widget/issues/967).
+* [Android] Add proguard rules to the plugin, so you don't have to add them to your app.
+* [Web] Implement `isReady()`, `isPaused()`, `isLoaded()`, `inBackground()` and `create()`. [#892](https://github.com/juicycleff/flutter-unity-view-widget/issues/892)
+
+The errors and progress for web, `[FlutterMethod]` and `FlutterMessageBatcher` need the updated [Unity scripts](/unitypackages/README.md#pending). For web you also have to export again.
+
+**Fixed**
+* Messages, errors and scene events that Unity sends while Flutter is still connecting are no longer lost. They arrive after `onUnityCreated`, in order.
+* `create()` returns `false` when you call `unload()` before Unity has started.
+* Callbacks that you add, change or remove in a rebuild now work, and removing one no longer crashes.
+* A widget that is removed while Unity is starting is now cleaned up.
+* `enablePlaceholder` can now be turned on and off. The old controller used to stay active, so every message arrived twice.
+* `inBackground()` now works on Android and iOS.
+* `unloadOnDispose` now works, on Android and iOS. Unity is unloaded when the last `UnityWidget` is disposed. [#862](https://github.com/juicycleff/flutter-unity-view-widget/issues/862)
+* [iOS] `isPaused()` no longer resumes Unity, and neither does sending a message to a paused player.
+* [iOS] A paused player also stays paused when another `UnityWidget` is disposed.
+* [iOS] `resume()` or `create()` right after `unload()` now starts Unity again, and `unload()` works while Unity is still starting.
+* [iOS] Messages from different Unity threads arrive in the order they were sent.
+* [iOS] `create()` no longer throws a `MissingPluginException`.
+* [iOS] `onUnitySceneLoaded` is now called for the scene with build index 0.
+* [iOS] `onUnityUnloaded` is now called.
+* [iOS] App lifecycle events are no longer sent to Unity several times after an unload and reload.
+* [iOS] With several widgets, only the one that shows Unity can resize it.
+* [Android] Fix a crash when Unity couldn't be created. [#984](https://github.com/juicycleff/flutter-unity-view-widget/issues/984)
+* [Android] Every widget now gets `onUnityUnloaded`, not only the one that created the player. A widget that needs Unity again before the unload is done doesn't.
+* [Android] All touches of a gesture now have the same device id, which fixes stuck touches with Unity's New Input System. Based on [#1057](https://github.com/juicycleff/flutter-unity-view-widget/pull/1057).
+* [Web] Messages sent before Unity has loaded now wait until it is ready.
+* [Web] `create()` after `unload()` loads Unity again, and `onUnityUnloaded` is called.
+* [Web] A `UnityWidget` no longer reacts to messages from the page of another one.
+
+**Behaviour to check when you upgrade**
+* `unloadOnDispose: true` used to do nothing. If you have it set, Unity now really unloads.
+* [iOS] Only `create()` and `resume()` start Unity again after an `unload()`. Other calls used to do that by accident.
+* [Android] `CustomUnityPlayer` is gone. If your own Kotlin code uses `UnityPlayerUtils.unityPlayer`, it's now a plain `UnityPlayer`, with its view in `UnityPlayerUtils.unityView`.
+* If your tests implement `UnityWidgetController`, add `postMessages()` and `callMethod()`. Classes that extend it don't need changes.
+
 ## 2022.3.1
 
 This is the first pub.dev release since 2022.2.1. It includes everything listed under 2022.3.0 and 2022.2.2 below, which were only tagged on GitHub.

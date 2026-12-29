@@ -33,3 +33,11 @@ class UnityCreatedEvent extends UnityEvent<void> {
 class UnityMessageEvent extends UnityEvent<dynamic> {
   UnityMessageEvent(super.unityId, super.value);
 }
+
+class UnityProgressEvent extends UnityEvent<double> {
+  UnityProgressEvent(super.unityId, super.value);
+}
+
+class UnityErrorEvent extends UnityEvent<UnityError> {
+  UnityErrorEvent(super.unityId, super.value);
+}

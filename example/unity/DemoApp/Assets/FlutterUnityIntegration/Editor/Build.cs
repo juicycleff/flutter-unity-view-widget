@@ -247,6 +247,13 @@ namespace FlutterUnityIntegration.Editor
                 Copy(sharedPath, Path.Combine(AndroidExportPath, "shared"));
             }
 
+            // Unity 6.2 requires unity.androidNdkPath and unity.androidSdkPath from gradle.properties.
+            // https://github.com/juicycleff/flutter-unity-view-widget/issues/1039
+#if UNITY_6000_2_OR_NEWER
+            // Copy gradle.properties from the Unity output to android/unityLibrary/
+            File.Copy(Path.Combine(APKPath, "gradle.properties"), Path.Combine(AndroidExportPath, "gradle.properties"), true);
+#endif
+
             // Modify build.gradle
             ModifyAndroidGradle(isPlugin);
 
@@ -278,6 +285,44 @@ namespace FlutterUnityIntegration.Editor
             indexHtmlText = indexHtmlText.Replace("<script>", @"
     <script>
         var mainUnityInstance;
+        var flutterUnityErrorSent = false;
+
+        // Tell Flutter that Unity can't be started, once per page load.
+        function flutterUnityError(message) {
+            console.error(message);
+            if (mainUnityInstance || flutterUnityErrorSent) return;
+            flutterUnityErrorSent = true;
+            window.parent.postMessage({
+                name: 'onUnityError',
+                data: { 'code': 'UNITY_CREATE_FAILED', 'message': String(message) },
+            }, '*');
+        }
+
+        function flutterUnityProgress(progress) {
+            window.parent.postMessage({ name: 'onUnityProgress', data: progress }, '*');
+        }
+
+        // Flutter knows with this that the page works.
+        flutterUnityProgress(0);
+
+        // The Unity loader only writes a failed download to the console.
+        const flutterUnityFetch = window.fetch;
+        window.fetch = function (resource, init) {
+            const url = String((resource && resource.url) || resource);
+            // Unity only uses HEAD to check its cache.
+            const isBuildFile = !mainUnityInstance && url.includes('Build/') && !(init && init.method == 'HEAD');
+            return flutterUnityFetch.apply(window, arguments).then(function (response) {
+                if (isBuildFile && response.status >= 400) {
+                    flutterUnityError('Failed to download ' + url + ' (HTTP ' + response.status + ')');
+                }
+                return response;
+            }, function (error) {
+                if (isBuildFile) {
+                    flutterUnityError('Failed to download ' + url + ' (' + error + ')');
+                }
+                throw error;
+            });
+        };
 
         window['handleUnityMessage'] = function (params) {
         window.parent.postMessage({
@@ -299,22 +344,47 @@ namespace FlutterUnityIntegration.Editor
         };
 
         window.parent.addEventListener('unityFlutterBiding', function (args) {
+            // This page stays registered after Flutter has replaced it.
+            if (!mainUnityInstance) return;
             const obj = JSON.parse(args.data);
             mainUnityInstance.SendMessage(obj.gameObject, obj.methodName, obj.message);
         });
 
         window.parent.addEventListener('unityFlutterBidingFnCal', function (args) {
+            if (!mainUnityInstance) return;
             mainUnityInstance.SendMessage('GameManager', 'HandleWebFnCall', args.data);
         });
         ");
 
-            indexHtmlText = indexHtmlText.Replace("canvas.style.width = \"960px\";", "canvas.style.width = \"100%\";");
-			indexHtmlText = indexHtmlText.Replace("canvas.style.height = \"600px\";", "canvas.style.height = \"100%\";");
+            // Unity 6000.7 sets the size on fullscreenContainer.
+            indexHtmlText = Regex.Replace(indexHtmlText, @"(canvas|fullscreenContainer)\.style\.(width|height) = ""\d+px"";", "$1.style.$2 = \"100%\";");
+
+            // Report loading problems and progress to Flutter.
+            indexHtmlText = indexHtmlText.Replace("alert(message);", "flutterUnityError(message);");
+            indexHtmlText = indexHtmlText.Replace("showBanner: unityShowBanner,", @"showBanner: function (message, type) {
+          if (type == 'error') flutterUnityError(message);
+          unityShowBanner(message, type);
+        },");
+            indexHtmlText = indexHtmlText.Replace("(progress) => {", @"(progress) => {
+          flutterUnityProgress(progress);");
+            // A server can also answer with another page, or a broken file.
+            indexHtmlText = indexHtmlText.Replace("script.onload = () => {", @"script.onload = () => {
+        if (typeof createUnityInstance == 'undefined') {
+          flutterUnityError(loaderUrl + ' is not a Unity loader');
+          return;
+        }");
+            indexHtmlText = indexHtmlText.Replace("document.body.appendChild(script);", @"script.onerror = () => flutterUnityError('Failed to download ' + loaderUrl);
+      document.body.appendChild(script);");
+
+            if (!indexHtmlText.Contains("}).then((unityInstance) => {"))
+            {
+                Debug.LogError("The WebGL template is not supported, Flutter won't know when Unity is ready. Set 'Player settings > Resolution and Presentation > WebGL Template' to Default.");
+            }
 
 			indexHtmlText = indexHtmlText.Replace("}).then((unityInstance) => {", @"
          }).then((unityInstance) => {
-           window.parent.postMessage('unityReady', '*');
            mainUnityInstance = unityInstance;
+           window.parent.postMessage('unityReady', '*');
          ");
 			File.WriteAllText(indexFile, indexHtmlText);
 
@@ -326,9 +396,11 @@ body { padding: 0; margin: 0; overflow: hidden; }
 #unity-container { position: absolute }
 #unity-container.unity-desktop { width: 100%; height: 100% }
 #unity-container.unity-mobile { width: 100%; height: 100% }
-#unity-canvas { background: #231F20 }
-.unity-mobile #unity-canvas { width: 100%; height: 100% }
+#unity-fullscreen-container { width: 100%; height: 100% }
+#unity-canvas { width: 100%; height: 100%; background: #231F20 }
 #unity-loading-bar { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: none }
+#unity-loading-container { display: none }
+#unity-loading-container #unity-loading-bar { display: block }
 #unity-logo { width: 154px; height: 130px; background: url('unity-logo-dark.png') no-repeat center }
 #unity-progress-bar-empty { width: 141px; height: 18px; margin-top: 10px; background: url('progress-bar-empty-dark.png') no-repeat center }
 #unity-progress-bar-full { width: 0%; height: 18px; margin-top: 10px; background: url('progress-bar-full-dark.png') no-repeat center }

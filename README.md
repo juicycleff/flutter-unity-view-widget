@@ -39,7 +39,7 @@ Flutter unity 3D widget for embedding unity in flutter. Now you can make awesome
   Users on Ubuntu have reported a lot of errors in the Unity export.
 - Emulator support is limited and requires special setup. Please use a physical device for Android and iOS.
 - Supports Unity 2019.4.3 up to 2022.3.x, we recommend the latest 2022.3 LTS.  
-  Check [this github issue](https://github.com/juicycleff/flutter-unity-view-widget/issues/967) for support of Unity 6.  
+  Unity 6 support on Android is new and hasn't been tested on a device yet. Check [this github issue](https://github.com/juicycleff/flutter-unity-view-widget/issues/967) before you use it.  
 - Use only OpenGLES3 as Graphics API on Android for AR compatibility.  
 - Windows isn't supported because of the lack of [Flutter PlatformView support](https://github.com/flutter/flutter/issues/31713).  
 
@@ -151,6 +151,12 @@ Attempting to change settings like `Development Build`, `Script Debugging` and `
 If you end up having to change a build setting that doesn't seem to respond, take a lookat the export script `FlutterUnityIntegration\Editor\Build.cs`.
 
 ### Unity exporting
+
+If you want to check your project first, click on **Flutter > Validate Project**. It finds common mistakes, like a missing scene or the wrong scripting backend, and can fix most settings for you. Platforms that your Flutter project doesn't have are skipped. On a build server you can run the same check, it exits with code 1 when there are errors:
+
+```
+Unity -batchmode -projectPath <path> -executeMethod FlutterUnityIntegration.Editor.ProjectValidator.ValidateFromCommandLine
+```
 
 1. After importing the unitypackage, you should now see a **Flutter** option at the top of the Unity editor.
 
@@ -331,7 +337,7 @@ allprojects {
 
 > The code above use the `debug` signConfig for all buildTypes, which can be changed as you well if you need specify signConfig.
 
-9. If you use `minifyEnabled true` in your *android/app/build.gradle* file, open the *android/unityLibrary/proguard-unity.txt* and change the following:
+9. If you use `minifyEnabled true` in your *android/app/build.gradle* file with version 2022.3.1 or older of this plugin (newer versions do this for you), open the *android/unityLibrary/proguard-unity.txt* and change the following:
 
 ```diff
 +    -keep class com.xraph.plugin.** {*;}
@@ -611,6 +617,53 @@ _unityWidgetController?.postMessage(
   speed, // Function parameter (string)
 );
 ```
+If you send a lot of small messages, for example while the user drags a slider, use a `UnityMessageBatcher`. It collects your messages and sends them together once per frame, and you don't have to change anything in Unity.
+
+``` dart
+final batcher = UnityMessageBatcher(_unityWidgetController!);
+
+// Every message arrives, in order.
+batcher.send('Player', 'Fire', 'left');
+
+// Only the last value of a frame arrives.
+batcher.sendLatest('Cube', 'SetRotationSpeed', speed);
+
+// When you are done with it.
+batcher.dispose();
+```
+
+#### Calling C# methods directly
+
+With the `[FlutterMethod]` attribute your C# methods can take a real type, so you don't have to parse strings. Extend `FlutterBehaviour` and mark the methods that Flutter can call:
+
+```C#
+using FlutterUnityIntegration;
+
+public class Player : FlutterBehaviour
+{
+    [FlutterMethod]
+    void SetSpeed(float speed) { }
+
+    // Flutter calls this 'moveTo', and Unity runs it 30 times per second at most.
+    [FlutterMethod("moveTo", MaxPerSecond = 30)]
+    void OnMove(MoveData data) { }
+}
+```
+
+``` dart
+// 'Player' is the name of the GameObject.
+_unityWidgetController?.callMethod('Player', 'SetSpeed', 2.5);
+_unityWidgetController?.callMethod('Player', 'moveTo', {'x': 1, 'y': 2});
+```
+
+- A method can't be static, and it can have one parameter or none. Anything that Newtonsoft.Json can read works: numbers, strings, enums, lists and your own classes.
+- With `MaxPerSecond` the last value always arrives, a bit later. Set `WhenLimited = FlutterMethodLimit.Drop` if you want to ignore the extra calls, for example for a button.
+- If the object or method doesn't exist, or the argument has the wrong type, you'll find an error in the Unity log that tells you what is available.
+- Flutter can reach a script while it's enabled. If you use `OnEnable` or `OnDisable` yourself, override them and call the base method.
+- Do you set **Managed Stripping Level** to Medium or High? Add `[UnityEngine.Scripting.Preserve]` to your data classes (like `MoveData`) and to each of their properties, otherwise Unity can strip what's needed to read the JSON. Public fields don't need it.
+
+You can also add these calls to a `UnityMessageBatcher`, with `batcher.add(UnityMessage.method('Player', 'SetSpeed', 2.5))`.
+
 ### Unity-Flutter
 
 1. Select the GameObject that should execute the communication and go to **Inspector > Add Component > Unity Message Manager**.
@@ -637,6 +690,20 @@ JObject o = JObject.FromObject(new
 });
 SendMessageToFlutter(o.ToString());
 ```
+
+If you send a lot of messages, use `FlutterMessageBatcher`. It sends everything from a frame in one go, you can use it from any thread, and Flutter still gets a separate `onUnityMessage` for every message.
+
+```C#
+// Every message arrives, in order.
+FlutterMessageBatcher.Send("coin collected");
+
+// Only the last value with this key arrives.
+FlutterMessageBatcher.SendLatest("position", transform.position.x.ToString());
+```
+
+A normal `SendMessageToFlutter` doesn't wait for the batch, so it can arrive first. Call `FlutterMessageBatcher.Flush()` before it if the order matters. On Android that only works on the main thread, other threads have to wait for the next frame.
+
+When you unload Unity, the batcher first sends what is waiting. On web those messages arrive just after `onUnityUnloaded`. Unity 2019.4 doesn't tell scripts about an unload, so there the last messages arrive when Unity starts again. The same goes for messages that other threads send after an unload on Android.
 
 
 ## Examples
@@ -793,6 +860,7 @@ class _UnityDemoScreenState extends State<UnityDemoScreen> {
 
 ## Props
  - `fullscreen` (Enable or disable fullscreen mode on Android)
+ - `unloadOnDispose` (Unload unity when the last `UnityWidget` is disposed, on Android and iOS)
 
 ## API
  - `pause()` (Use this to pause unity player)
@@ -800,9 +868,15 @@ class _UnityDemoScreenState extends State<UnityDemoScreen> {
  - `unload()` (Use this to unload unity player) *Requires Unity 2019.4.3 or later
  - `quit()` (Use this to quit unity player)
  - `postMessage(String gameObject, methodName, message)` (Allows you invoke commands in Unity from flutter)
+ - `callMethod(String target, String method, [Object? argument])` (Call a C# method that has the `[FlutterMethod]` attribute)
+ - `postMessages(List<UnityMessage> messages)` (Send several messages with one call, unity gets them in order)
+ - `create()` (Use this to start unity again after `unload()`, or on web to retry after an error)
+ - `isReady()`, `isLoaded()`, `isPaused()` and `inBackground()` (Ask for the current state, this never changes it)
  - `onUnityMessage(data)` (Unity to flutter binding and listener)
  - `onUnityUnloaded()` (Unity to flutter listener when unity is unloaded)
  - `onUnitySceneLoaded(String name, int buildIndex, bool isLoaded, bool isValid,)` (Unity to flutter binding and listener when new scene is loaded)
+ - `onUnityError(UnityError error)` (Called when something goes wrong, for example when unity can't be started or a download fails on web)
+ - `onUnityProgress(double progress)` (Loading progress from 0 to 1, only on web)
 
  ## Troubleshooting
 
@@ -1023,6 +1097,23 @@ Flutter on default doesn't support `--flavor` for building web. But you can set 
    > commandLineArgs.add("--profiler-output-file=" + workingDir + "/build/il2cpp_"+ abi + "_" + configuration + "/il2cpp_conv.traceevents")
 
 ### Web GL
+
+If Unity can't be loaded, `onUnityError` tells you why. You can show your own loading screen and a retry button:
+
+```dart
+UnityWidget(
+  onUnityCreated: (controller) => _controller = controller,
+  onUnityProgress: (progress) => setState(() => _progress = progress),
+  onUnityError: (error) => setState(() => _error = error.message),
+)
+
+// Loads Unity again, returns false if it fails once more.
+final started = await _controller?.create();
+```
+
+This needs an export with the **Default** WebGL template, made with the latest scripts from this repository.
+
+It's best to show one `UnityWidget` at a time on web. Every widget loads its own copy of Unity, and a message that you send to one of them reaches the others too.
 
 Flutter widgets stacked on top of the UnityWidget will not register clicks or taps. This is a [Flutter issue](https://github.com/flutter/flutter/issues/72273) and can be solved by using the  [PointerInterceptor](https://pub.dev/packages/pointer_interceptor) package.
 

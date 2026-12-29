@@ -3,9 +3,11 @@ import 'dart:developer';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:web/web.dart' as web;
 
 import '../facade_controller.dart';
 import '../helpers/misc.dart';
+import '../helpers/types.dart';
 import 'web_unity_widget_controller.dart';
 import 'web_unity_widget_view.dart';
 
@@ -20,6 +22,8 @@ class UnityWidget extends StatefulWidget {
     this.unloadOnDispose = false,
     this.printSetupLog = true,
     this.onUnityUnloaded,
+    this.onUnityError,
+    this.onUnityProgress,
     this.gestureRecognizers,
     this.placeholder,
     this.useAndroidViewSurface = false,
@@ -42,6 +46,13 @@ class UnityWidget extends StatefulWidget {
   ///Event fires when the [UnityWidget] unity player gets unloaded.
   final UnityUnloadCallback? onUnityUnloaded;
 
+  /// Event fires when something goes wrong, for example when Unity can't be
+  /// started. [onUnityCreated] is still called in that case.
+  final UnityErrorCallback? onUnityError;
+
+  /// Event fires while Unity is loading, with a value from 0 to 1. (Web only)
+  final UnityProgressCallback? onUnityProgress;
+
   final Set<Factory<OneSequenceGestureRecognizer>>? gestureRecognizers;
 
   /// Set to true to force unity to fullscreen
@@ -56,7 +67,8 @@ class UnityWidget extends StatefulWidget {
   /// This flag tells android to load unity as the flutter app starts (Android only)
   final bool runImmediately;
 
-  /// This flag tells android to unload unity whenever widget is disposed
+  /// This flag tells Android and iOS to unload unity when the last [UnityWidget]
+  /// is disposed
   final bool unloadOnDispose;
 
   /// This flag enables placeholder widget
@@ -87,7 +99,8 @@ class UnityWidget extends StatefulWidget {
 typedef WebUnityWidgetState = _UnityWidgetState;
 
 class _UnityWidgetState extends State<UnityWidget> {
-  UnityWidgetController? _controller;
+  WebUnityWidgetController? _controller;
+  UnityError? _pageError;
 
   @override
   Future<void> dispose() async {
@@ -113,14 +126,50 @@ class _UnityWidgetState extends State<UnityWidget> {
 
     return WebUnityWidgetView(
       onWebViewCreated: _onPlatformViewCreated,
+      onError: _onPageError,
       unityOptions: unityOptions,
     );
   }
 
-  Future<void> _onPlatformViewCreated() async {
-    final controller = await WebUnityWidgetController.init(0, this);
+  void _onPageError(UnityError error) {
+    final controller = _controller;
+    if (controller == null) {
+      _pageError = error;
+    } else if (!controller.unityReady) {
+      controller.handleError(error);
+    }
+  }
+
+  @override
+  void didUpdateWidget(UnityWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enablePlaceholder && !oldWidget.enablePlaceholder) {
+      // The placeholder takes the place of the page.
+      _controller?.dispose();
+      _controller = null;
+      _pageError = null;
+    }
+  }
+
+  Future<void> _onPlatformViewCreated(void Function() reloadPage,
+      bool Function(web.MessageEvent event) isFromPage) async {
+    final controller = await WebUnityWidgetController.init(0, this,
+        reloadPage: reloadPage, isFromPage: isFromPage);
+    if (!mounted || widget.enablePlaceholder) {
+      controller.dispose();
+      return;
+    }
+
     _controller = controller;
-    widget.onUnityCreated(controller);
+    try {
+      widget.onUnityCreated(controller);
+    } finally {
+      final pageError = _pageError;
+      if (pageError != null) {
+        _pageError = null;
+        controller.handleError(pageError);
+      }
+    }
 
     if (widget.printSetupLog) {
       log('*********************************************');

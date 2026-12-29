@@ -301,11 +301,16 @@ public static class XcodePostBuild
 
         var inScope = false;
         var markerDetected = false;
+        var inImplementation = false;
+        var handlersAdded = false;
 
         EditCodeFile(path, line =>
         {
-            if (line.Trim() == "@end")
+            // Newer Unity versions also have an @interface that ends with @end in this file.
+            inImplementation |= line.StartsWith("@implementation UnityAppController");
+            if (inImplementation && !handlersAdded && line.Trim() == "@end")
             {
+                handlersAdded = true;
                 return new string[]
                 {
                     "",
@@ -328,7 +333,8 @@ public static class XcodePostBuild
                 };
             }
 
-            inScope |= line.Contains("- (void)startUnity:");
+            // The parameter was removed in Unity 2022.3.72, 6000.0.68 and 6000.3.7
+            inScope |= line.Contains("- (void)startUnity");
             markerDetected |= inScope && line.Contains(TouchedMarker);
 
             //Find the end of the startUnity function, a } without any indentation.  (regex: starts with } followed by any whitespace)

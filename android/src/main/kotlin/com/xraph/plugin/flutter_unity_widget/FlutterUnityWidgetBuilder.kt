@@ -17,7 +17,8 @@ class FlutterUnityWidgetBuilder : FlutterUnityWidgetOptionsSink {
                 id,
                 context,
                 binaryMessenger,
-                lifecycle
+                lifecycle,
+                options
         )
         controller.bootstrap()
 

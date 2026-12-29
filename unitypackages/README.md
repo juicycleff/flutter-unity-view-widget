@@ -35,7 +35,14 @@ Changes for `2022.1.7f1` and earlier were collected retroactively and might not 
 
 ## Pending
 > Example Unity project, not in a unitypackage yet.
-* None
+* Add the `[FlutterMethod]` attribute and `FlutterBehaviour`, to call C# methods from Flutter with typed arguments and an optional rate limit.
+* Add `FlutterMessageBatcher`, to send many small messages to Flutter once per frame.
+* Add **Flutter > Validate Project**, which checks your project settings before you export.
+* (Web) Report loading errors and progress to Flutter. A failure no longer shows an `alert`.
+* (Web) Fill the widget in Unity 6000.7, where the template has changed.
+* (iOS) Wait for Unity to start in Unity 2022.3.72+, 6000.0.68+ and 6000.3.7+, where `startUnity` has changed.
+* (iOS) Fix the build error `redefinition of 'OnUnityMessage'` in newer Unity 6000.3 versions, seen in 6000.3.31.
+* (Android) Copy `gradle.properties` for Unity 6000.2 and newer. [#1039](https://github.com/juicycleff/flutter-unity-view-widget/issues/1039)
 
 ## 6000.0.2
 > fuw-6000.0.2.unitypackage
@@ -55,7 +62,7 @@ Changes for `2022.1.7f1` and earlier were collected retroactively and might not 
 * Fix iOS exports for Unity 6000.0 breaking changes.   
 **Note** 
 * This package remains backwards compatible with previous Unity versions like 2022.3.
-* Android exports with Unity 6 are not compatible with the Flutter plugin 2022.x or earlier.
+* Android exports with Unity 6 are not compatible with the Flutter plugin 2022.3.1 or earlier.
 
 ## 2022.3.0
 >fuw-2022.3.0.unitypackage
