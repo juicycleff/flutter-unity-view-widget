@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Threading;
 using Newtonsoft.Json;
 using UnityEngine;
@@ -38,10 +41,19 @@ namespace FlutterUnityIntegration
 
         private static readonly object Lock = new object();
         private static readonly List<QueuedMessage> Queue = new List<QueuedMessage>();
+        // Messages that are too large to send in a single frame.
+        private static readonly Queue<IEnumerator<string>> Parts = new Queue<IEnumerator<string>>();
+        // Kept between batches, so that a batch every frame doesn't leave much for the garbage collector.
+        private static readonly StringBuilder Buffer = new StringBuilder();
+        private const int MaxBufferSize = 256 * 1024;
         // Null when there is no next frame to wait for: in edit mode, before Unity has started and once it is unloaded.
         private static SynchronizationContext _mainThread;
         private static int _mainThreadId;
         private static bool _flushScheduled;
+        [ThreadStatic] private static bool _isSending;
+
+        /// <summary>Whether this thread is sending right now. A log at that time is about the sending itself.</summary>
+        internal static bool IsSending => _isSending;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void Initialize()
@@ -52,6 +64,7 @@ namespace FlutterUnityIntegration
                 _mainThreadId = Thread.CurrentThread.ManagedThreadId;
                 // Static fields can survive a restart of Unity, but what an earlier run has scheduled does not.
                 Flush();
+                if (Parts.Count > 0) ScheduleFlush();
             }
 
             Application.quitting -= Stop;
@@ -67,6 +80,7 @@ namespace FlutterUnityIntegration
         {
             lock (Lock)
             {
+                while (Parts.Count > 0) AddNextPart();
                 Flush();
                 _mainThread = null;
             }
@@ -79,7 +93,7 @@ namespace FlutterUnityIntegration
             {
                 lock (Lock)
                 {
-                    return Queue.Count;
+                    return Queue.Count + Parts.Count;
                 }
             }
         }
@@ -130,14 +144,72 @@ namespace FlutterUnityIntegration
                 }
                 else
                 {
-                    var messages = new string[Queue.Count];
-                    for (var i = 0; i < messages.Length; i++) messages[i] = Queue[i].Message;
-                    message = BatchPrefix + JsonConvert.SerializeObject(messages);
+                    message = CreateBatch();
                 }
 
                 Queue.Clear();
-                NativeAPI.SendMessageToFlutter(message);
+                _isSending = true;
+                try
+                {
+                    NativeAPI.SendMessageToFlutter(message);
+                }
+                finally
+                {
+                    _isSending = false;
+                }
             }
+        }
+
+        /// <summary>Sends one of the parts in every frame, each part is only created when it is its turn.</summary>
+        internal static void SendParts(IEnumerator<string> parts)
+        {
+            lock (Lock)
+            {
+                Parts.Enqueue(parts);
+                if (_mainThread != null)
+                {
+                    ScheduleFlush();
+                    return;
+                }
+
+                while (Parts.Count > 0) AddNextPart();
+                Flush();
+            }
+        }
+
+        private static void AddNextPart()
+        {
+            var parts = Parts.Peek();
+            try
+            {
+                if (parts.MoveNext())
+                {
+                    Queue.Add(new QueuedMessage { Message = parts.Current });
+                    return;
+                }
+            }
+            catch (Exception e)
+            {
+                // The other messages still have to be sent.
+                Debug.LogException(e);
+            }
+            Parts.Dequeue();
+        }
+
+        private static string CreateBatch()
+        {
+            Buffer.Append(BatchPrefix);
+            using (var writer = new JsonTextWriter(new StringWriter(Buffer, CultureInfo.InvariantCulture)))
+            {
+                writer.WriteStartArray();
+                foreach (var queued in Queue) writer.WriteValue(queued.Message);
+                writer.WriteEndArray();
+            }
+
+            var message = Buffer.ToString();
+            Buffer.Length = 0;
+            if (Buffer.Capacity > MaxBufferSize) Buffer.Capacity = 0;
+            return message;
         }
 
         private static void Add(string key, string message)
@@ -158,7 +230,17 @@ namespace FlutterUnityIntegration
 
             _flushScheduled = true;
             // Unity runs this on the main thread, after every Update.
-            _mainThread.Post(_ => Flush(), null);
+            _mainThread.Post(_ => FlushFrame(), null);
+        }
+
+        private static void FlushFrame()
+        {
+            lock (Lock)
+            {
+                if (Parts.Count > 0) AddNextPart();
+                Flush();
+                if (Parts.Count > 0) ScheduleFlush();
+            }
         }
     }
 }

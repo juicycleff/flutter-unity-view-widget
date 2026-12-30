@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json;
@@ -36,8 +35,8 @@ namespace FlutterUnityIntegration
             public Target Target;
             public Method Method;
             public float NextTime;
-            public bool IsWaiting;
-            public JToken WaitingArgument;
+            public readonly Queue<JToken> WaitingArguments = new Queue<JToken>();
+            public bool IsWaiting => WaitingArguments.Count > 0;
         }
 
         private class Target
@@ -66,7 +65,22 @@ namespace FlutterUnityIntegration
             }
         }
 
+        private class PendingRequest
+        {
+            public string Id;
+            public string Name;
+            public float TimeLeft;
+            public Action<JToken> OnReply;
+            public Action<string> OnError;
+        }
+
         private static readonly List<Target> Targets = new List<Target>();
+        private static readonly Dictionary<string, Dictionary<string, Action<JToken>>> Handlers =
+            new Dictionary<string, Dictionary<string, Action<JToken>>>();
+        private static readonly List<PendingRequest> Requests = new List<PendingRequest>();
+        // A late reply from before a restart of Unity must not answer a new request.
+        private static readonly string Session = Guid.NewGuid().ToString("N");
+        private static int _lastRequest;
         private static readonly List<Call> WaitingCalls = new List<Call>();
         private static readonly Dictionary<Type, List<Method>> MethodCache = new Dictionary<Type, List<Method>>();
         private static FlutterMethods _instance;
@@ -77,6 +91,8 @@ namespace FlutterUnityIntegration
             // Static fields can survive a restart of Unity, or play mode without a domain reload.
             Targets.Clear();
             WaitingCalls.Clear();
+            Handlers.Clear();
+            Requests.Clear();
             _instance = null;
         }
 
@@ -103,13 +119,119 @@ namespace FlutterUnityIntegration
                 target.Calls[method.Name] = new Call { Target = target, Method = method };
             }
             Targets.Add(target);
+            CreateInstance();
+        }
 
-            if (_instance == null)
+        private static void CreateInstance()
+        {
+            if (_instance != null) return;
+
+            var owner = new GameObject(GameObjectName);
+            DontDestroyOnLoad(owner);
+            _instance = owner.AddComponent<FlutterMethods>();
+        }
+
+        /// <summary>
+        /// Lets Flutter call code that is not in a MonoBehaviour, with the same Dart code as for a method.
+        /// It replaces an earlier handler for the same target and method.
+        /// </summary>
+        /// <example>
+        /// <code>
+        /// FlutterMethods.AddHandler&lt;float&gt;("Audio", "SetVolume", volume => AudioListener.volume = volume);
+        /// </code>
+        /// </example>
+        public static void AddHandler<T>(string target, string method, Action<T> handler)
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            AddHandler(target, method, argument =>
             {
-                var owner = new GameObject(GameObjectName);
-                DontDestroyOnLoad(owner);
-                _instance = owner.AddComponent<FlutterMethods>();
+                object value;
+                try
+                {
+                    value = FlutterJson.ToObject(argument, typeof(T));
+                }
+                catch (Exception e)
+                {
+                    LogWrongType($"{target}.{method}", typeof(T), argument, e, null);
+                    return;
+                }
+                handler((T)value);
+            });
+        }
+
+        /// <summary>The same as the other AddHandler, for a method without a parameter.</summary>
+        public static void AddHandler(string target, string method, Action handler)
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            AddHandler(target, method, (JToken _) => handler());
+        }
+
+        private static void AddHandler(string target, string method, Action<JToken> handler)
+        {
+            if (string.IsNullOrEmpty(target)) throw new ArgumentException("The name can't be empty", nameof(target));
+            if (string.IsNullOrEmpty(method)) throw new ArgumentException("The name can't be empty", nameof(method));
+
+            if (!Handlers.TryGetValue(target, out var methods)) Handlers[target] = methods = new Dictionary<string, Action<JToken>>();
+            methods[method] = handler;
+            CreateInstance();
+        }
+
+        public static void RemoveHandler(string target, string method)
+        {
+            if (Handlers.TryGetValue(target, out var methods) && methods.Remove(method) && methods.Count == 0) Handlers.Remove(target);
+        }
+
+        internal static string AddRequest<T>(string name, Action<T> onReply, Action<string> onError, float timeout)
+        {
+            CreateInstance();
+            var request = new PendingRequest
+            {
+                Id = $"{Session}-{++_lastRequest}",
+                Name = name,
+                TimeLeft = timeout,
+                OnError = onError ?? (message => Debug.LogError($"[FlutterEvents] {message}"))
+            };
+            request.OnReply = data =>
+            {
+                object value;
+                try
+                {
+                    value = FlutterJson.ToObject(data, typeof(T));
+                }
+                catch (Exception e)
+                {
+                    request.OnError($"The reply to {name} is not a {typeof(T).Name}: {e.Message}");
+                    return;
+                }
+                onReply((T)value);
+            };
+            Requests.Add(request);
+            return request.Id;
+        }
+
+        // Dart calls this for the reply to a request.
+        [Preserve]
+        private void ReceiveReply(string message)
+        {
+            string id;
+            JToken data;
+            try
+            {
+                var json = FlutterJson.Parse(message);
+                id = (string)json["request"];
+                data = json["data"];
             }
+            catch (Exception e)
+            {
+                Debug.LogError($"[FlutterEvents] Could not read the reply from Flutter: {e.Message}\n{message}");
+                return;
+            }
+
+            // It can be too late, or another UnityWidget has replied already.
+            var request = Requests.Find(pending => pending.Id == id);
+            if (request == null) return;
+            Requests.Remove(request);
+            request.OnReply(data);
         }
 
         public static void Unregister(MonoBehaviour script)
@@ -204,14 +326,10 @@ namespace FlutterUnityIntegration
             JToken argument;
             try
             {
-                // By default Newtonsoft changes strings that look like a date.
-                using (var reader = new JsonTextReader(new StringReader(message)) { DateParseHandling = DateParseHandling.None })
-                {
-                    var json = JObject.Load(reader);
-                    targetName = (string)json["target"];
-                    methodName = (string)json["method"];
-                    argument = json["argument"];
-                }
+                var json = (JObject)FlutterJson.Parse(message);
+                targetName = (string)json["target"];
+                methodName = (string)json["method"];
+                argument = json["argument"];
             }
             catch (Exception e)
             {
@@ -232,6 +350,19 @@ namespace FlutterUnityIntegration
                 Handle(call, argument);
             }
 
+            if (Handlers.TryGetValue(targetName ?? "", out var handlers) && handlers.TryGetValue(methodName ?? "", out var handler))
+            {
+                found = true;
+                try
+                {
+                    handler(argument);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
+
             if (!found) LogNotFound(targetName, methodName, targets);
         }
 
@@ -241,10 +372,19 @@ namespace FlutterUnityIntegration
             {
                 if (call.IsWaiting || Time.realtimeSinceStartup < call.NextTime)
                 {
-                    if (call.Method.Limit == FlutterMethodLimit.Drop) return;
-                    if (!call.IsWaiting) WaitingCalls.Add(call);
-                    call.IsWaiting = true;
-                    call.WaitingArgument = argument;
+                    switch (call.Method.Limit)
+                    {
+                        case FlutterMethodLimit.Drop:
+                            return;
+                        case FlutterMethodLimit.KeepFirst:
+                            if (call.IsWaiting) return;
+                            break;
+                        case FlutterMethodLimit.KeepLatest:
+                            if (call.IsWaiting) call.WaitingArguments.Dequeue();
+                            break;
+                    }
+                    if (!WaitingCalls.Contains(call)) WaitingCalls.Add(call);
+                    call.WaitingArguments.Enqueue(argument);
                     return;
                 }
                 call.NextTime = Time.realtimeSinceStartup + call.Method.Interval;
@@ -255,15 +395,45 @@ namespace FlutterUnityIntegration
 
         private void Update()
         {
-            if (WaitingCalls.Count == 0) return;
+            if (Requests.Count > 0) UpdateRequests();
+            if (WaitingCalls.Count > 0) UpdateWaitingCalls();
+        }
 
+        private static void UpdateRequests()
+        {
+            // Unity was not running for the whole time after a pause, and neither was the reply.
+            var elapsed = Mathf.Min(Time.unscaledDeltaTime, 0.5f);
+            foreach (var request in Requests) request.TimeLeft -= elapsed;
+
+            foreach (var request in Requests.Where(request => request.TimeLeft <= 0).ToList())
+            {
+                Requests.Remove(request);
+                try
+                {
+                    request.OnError($"Flutter did not reply to {request.Name} in time");
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
+        }
+
+        private static void UpdateWaitingCalls()
+        {
             var now = Time.realtimeSinceStartup;
             foreach (var call in WaitingCalls.Where(call => now >= call.NextTime).ToList())
             {
-                WaitingCalls.Remove(call);
-                call.IsWaiting = false;
-                call.NextTime = now + call.Method.Interval;
-                Invoke(call, call.WaitingArgument);
+                // More than one call can fit in a frame, but don't catch up on the time that Unity was paused.
+                call.NextTime = Mathf.Max(call.NextTime, now - 0.1f);
+                while (call.IsWaiting && now >= call.NextTime)
+                {
+                    call.NextTime = call.Method.Limit == FlutterMethodLimit.Queue
+                        ? call.NextTime + call.Method.Interval
+                        : now + call.Method.Interval;
+                    Invoke(call, call.WaitingArguments.Dequeue());
+                }
+                if (!call.IsWaiting) WaitingCalls.Remove(call);
             }
         }
 
@@ -279,12 +449,11 @@ namespace FlutterUnityIntegration
             {
                 try
                 {
-                    arguments = new[] { Convert(argument, method.ParameterType) };
+                    arguments = new[] { FlutterJson.ToObject(argument, method.ParameterType) };
                 }
                 catch (Exception e)
                 {
-                    Debug.LogError($"[FlutterMethod] {call.Target.Name}.{method.Name} needs a {method.ParameterType.Name}, " +
-                                   $"but Flutter sent {argument?.ToString(Formatting.None) ?? "nothing"}: {e.Message}", script);
+                    LogWrongType($"{call.Target.Name}.{method.Name}", method.ParameterType, argument, e, script);
                     return;
                 }
             }
@@ -300,18 +469,10 @@ namespace FlutterUnityIntegration
             }
         }
 
-        private static object Convert(JToken argument, Type type)
+        private static void LogWrongType(string name, Type type, JToken argument, Exception e, MonoBehaviour script)
         {
-            if (type == typeof(JToken)) return argument;
-            if (argument == null || argument.Type == JTokenType.Null)
-            {
-                if (type.IsValueType && Nullable.GetUnderlyingType(type) == null)
-                    throw new ArgumentException("null is not allowed");
-                return null;
-            }
-            // Give a script that wants a string the json of other values, like postJsonMessage does.
-            if (type == typeof(string) && argument.Type != JTokenType.String) return argument.ToString(Formatting.None);
-            return argument.ToObject(type);
+            Debug.LogError($"[FlutterMethod] {name} needs a {type.Name}, " +
+                           $"but Flutter sent {argument?.ToString(Formatting.None) ?? "nothing"}: {e.Message}", script);
         }
 
         private static void LogNotFound(string targetName, string methodName, List<Target> targets)
@@ -324,7 +485,13 @@ namespace FlutterUnityIntegration
                 return;
             }
 
-            var names = Targets.Select(target => target.Name).Distinct().ToList();
+            if (Handlers.TryGetValue(targetName ?? "", out var handlers))
+            {
+                Debug.LogError($"[FlutterMethod] '{targetName}' has no method '{methodName}'. It has: {string.Join(", ", handlers.Keys)}.");
+                return;
+            }
+
+            var names = Targets.Select(target => target.Name).Concat(Handlers.Keys).Distinct().ToList();
             Debug.LogError($"[FlutterMethod] There is no active script with the name '{targetName}', so '{methodName}' was not called. " +
                            (names.Count == 0 ? "No scripts are active." : $"Active are: {string.Join(", ", names)}."));
         }

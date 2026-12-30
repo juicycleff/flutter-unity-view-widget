@@ -97,6 +97,7 @@ abstract class UnityWidgetController {
   /// [target] is the name of a `FlutterBehaviour` in Unity, by default that is
   /// the name of its game object. [argument] can be anything that `json.encode`
   /// accepts, Unity converts it to the parameter type of the method.
+  /// Use a `Uint8List` for a `byte[]` parameter.
   ///
   /// ```dart
   /// callMethod("Player", "SetSpeed", 2.5)

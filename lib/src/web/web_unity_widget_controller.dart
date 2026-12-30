@@ -10,6 +10,7 @@ import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:stream_transform/stream_transform.dart';
 
 import '../facade_controller.dart';
+import '../helpers/custom_event.dart';
 import '../helpers/events.dart';
 import '../helpers/misc.dart';
 import '../helpers/types.dart';
@@ -48,6 +49,11 @@ class WebUnityWidgetController extends UnityWidgetController {
   bool _needsReload = false;
   bool _unloaded = false;
   bool _disposed = false;
+
+  late final UnityMessageDispatcher _dispatcher =
+      UnityMessageDispatcher((gameObject, methodName, message) {
+    if (!_disposed) postMessage(gameObject, methodName, message);
+  });
 
   // Loads the Unity page again.
   final void Function()? _reloadPage;
@@ -217,9 +223,13 @@ class WebUnityWidgetController extends UnityWidgetController {
   // The callbacks are looked up for every event, because a rebuild of the parent
   // can add, change or remove them.
   void _connectStreams() {
-    _onUnityMessageSub = _events.whereType<UnityMessageEvent>().listen(
-        (UnityMessageEvent e) =>
-            _unityWidgetState.widget.onUnityMessage?.call(e.value));
+    _onUnityMessageSub = _events
+        .whereType<UnityMessageEvent>()
+        .listen((UnityMessageEvent e) => _dispatcher.dispatch(
+              e.value,
+              onMessage: _unityWidgetState.widget.onUnityMessage,
+              onEvent: _unityWidgetState.widget.onUnityEvent,
+            ));
 
     _onUnitySceneLoadedSub = _events.whereType<UnitySceneLoadedEvent>().listen(
         (UnitySceneLoadedEvent e) =>

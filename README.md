@@ -39,7 +39,7 @@ Flutter unity 3D widget for embedding unity in flutter. Now you can make awesome
   Users on Ubuntu have reported a lot of errors in the Unity export.
 - Emulator support is limited and requires special setup. Please use a physical device for Android and iOS.
 - Supports Unity 2019.4.3 up to 2022.3.x, we recommend the latest 2022.3 LTS.  
-  Unity 6 support on Android is new and hasn't been tested on a device yet. Check [this github issue](https://github.com/juicycleff/flutter-unity-view-widget/issues/967) before you use it.  
+  Unity 6 support on Android is new. It's tested with Unity 6000.3 on a Pixel 11 Pro. If something doesn't work for you, please report it in [this github issue](https://github.com/juicycleff/flutter-unity-view-widget/issues/967).  
 - Use only OpenGLES3 as Graphics API on Android for AR compatibility.  
 - Windows isn't supported because of the lack of [Flutter PlatformView support](https://github.com/flutter/flutter/issues/31713).  
 
@@ -118,6 +118,7 @@ These instructions assume you are using a new Unity project. If you open the exa
   The Unity export will modify some files in  the `/android` and `/ios` folders of your flutter project. If your Unity project is in a different location the export might (partially) fail.
 
   > The expected path is *<flutter-project>/unity/__project-name__/...*
+  > Is your Unity project somewhere else? Choose your Flutter project in **Flutter > Export Window**.
 
 
 2. Make sure you have downloaded a *fuw-XXXX.unitypackage* file mentioned in <b>prerequisites</b>.
@@ -166,12 +167,21 @@ Unity -batchmode -projectPath <path> -executeMethod FlutterUnityIntegration.Edit
    This will export to *android/unityLibrary*.
   - For iOS use **Export iOS Debug** or **Export iOS Release**.  
    This will export to *ios/UnityLibrary*.
+  - **Flutter > Export Window** has the same exports with more options, like the scenes to include and the location of your Flutter project.
   - Do not use **Flutter > Export _Platform_ plugin** as it was specially added to work with [`flutter_unity_cli`](https://github.com/juicycleff/flutter_unity_cli) for larger projects.
  
   <img src="https://github.com/juicycleff/flutter-unity-view-widget/blob/master/files/Unity_Build_Options.png?raw=true" width="400" />
  
    If you use git, you will probably want to add these unityLibrary folders to your gitignore file.
    These folders can get huge and are not guaranteed to work on another computer.
+
+On a build server you can export from the command line. Use `Android`, `iOS` or `WebGL` as the build target:
+
+```
+Unity -batchmode -quit -projectPath <path> -buildTarget Android -executeMethod FlutterUnityIntegration.Editor.Build.ExportFromCommandLine
+```
+
+Add `-flutterProject <path>` if your Flutter project isn't in the default location, `-flutterDevelopment` for a debug export, or `-flutterScenes "Assets/A.unity;Assets/B.unity"` to pick the scenes. Unity stops with exit code 1 when the export fails.
 
 
 
@@ -216,7 +226,7 @@ android {
 
 
 2. Depending on your gradle version, you might need to make sure the `minSdkVersion` set in `android\app\build.gradle` matches the version that is set in Unity.  
-Check the **Minimum API Level** setting in the Unity player settings, and match that version.
+Check the **Minimum API Level** setting in the Unity player settings, and match that version. Unity 6000.3 needs at least 25, which is higher than the default of Flutter.
 
 3. (optional) Fixing Unity plugins.  
 The Unity widget will function without this step, but some Unity plugins like ArFoundation will throw `mUnityPlayer` errors on newer Unity versions.  
@@ -428,6 +438,8 @@ allprojects {
 ### Setup AR
 
 ![gif](https://github.com/juicycleff/flutter-unity-view-widget/blob/master/files/ar-demo.gif?raw=true)
+
+ You can do most of the work in Unity with the menu **Flutter > AR Foundation**. It adds the packages, changes the player settings and creates a scene with an AR session. After that, turn on ARCore and ARKit in **Project settings > XR Plug-in Management**.
 
  The following setup for AR is done after making an export from Unity.
 
@@ -657,12 +669,15 @@ _unityWidgetController?.callMethod('Player', 'moveTo', {'x': 1, 'y': 2});
 ```
 
 - A method can't be static, and it can have one parameter or none. Anything that Newtonsoft.Json can read works: numbers, strings, enums, lists and your own classes.
-- With `MaxPerSecond` the last value always arrives, a bit later. Set `WhenLimited = FlutterMethodLimit.Drop` if you want to ignore the extra calls, for example for a button.
+- Types of Unity work too: a `Vector3` is `{'x': 1, 'y': 2, 'z': 3}`, and a `Color` is `'#ff8800'` or `{'r': 1, 'g': 0.5, 'b': 0}`. For a `byte[]` you send a `Uint8List`.
+- With `MaxPerSecond` the last value always arrives, a bit later, unless the script is disabled before that. You can change what happens to the other calls with `WhenLimited`: `Drop` ignores them, for example for a button, `KeepFirst` keeps the first one that has to wait, and `Queue` runs all of them in order.
 - If the object or method doesn't exist, or the argument has the wrong type, you'll find an error in the Unity log that tells you what is available.
 - Flutter can reach a script while it's enabled. If you use `OnEnable` or `OnDisable` yourself, override them and call the base method.
 - Do you set **Managed Stripping Level** to Medium or High? Add `[UnityEngine.Scripting.Preserve]` to your data classes (like `MoveData`) and to each of their properties, otherwise Unity can strip what's needed to read the JSON. Public fields don't need it.
 
 You can also add these calls to a `UnityMessageBatcher`, with `batcher.add(UnityMessage.method('Player', 'SetSpeed', 2.5))`.
+
+Your code doesn't have to be in a scene. Add a script at the start with `FlutterBehaviour.Create<Player>("Player")`, or use `FlutterMethods.AddHandler<float>("Audio", "SetVolume", volume => AudioListener.volume = volume)` when it isn't a `MonoBehaviour`.
 
 ### Unity-Flutter
 
@@ -702,6 +717,103 @@ FlutterMessageBatcher.SendLatest("position", transform.position.x.ToString());
 ```
 
 A normal `SendMessageToFlutter` doesn't wait for the batch, so it can arrive first. Call `FlutterMessageBatcher.Flush()` before it if the order matters. On Android that only works on the main thread, other threads have to wait for the next frame.
+
+#### Sending events with data
+
+A `FlutterBehaviour` can send events with real data, so you don't have to make and parse JSON yourself:
+
+```C#
+public class Player : FlutterBehaviour
+{
+    void Die()
+    {
+        SendToFlutter("died", new Dictionary<string, object> { ["score"] = 12, ["at"] = transform.position });
+    }
+}
+```
+
+``` dart
+UnityWidget(
+  onUnityCreated: onUnityCreated,
+  onUnityEvent: (event) {
+    if (event.source == 'Player' && event.name == 'died') {
+      print('${event.data['score']} points at ${event.data['at']['x']}');
+    }
+  },
+)
+```
+
+There are a few more ways to send something:
+
+| Method | What it does |
+|---|---|
+| `SendToFlutter` | Every event arrives, in order. |
+| `SendLatestToFlutter` | Only the last event of a frame arrives. Use it for a position. |
+| `SendChangesToFlutter` | Only the fields that changed are sent, and `event.isPartial` is true. Use it for the state of your game. |
+| `SendBytesToFlutter` | Sends a `byte[]`, which arrives as a `Uint8List`. Large data is spread over several frames, and you can compress it. |
+| `RequestFromFlutter` | Asks Flutter something. You answer with `event.reply(value)`. |
+
+Outside a `FlutterBehaviour` you can use the same methods on `FlutterEvents`. Without an `onUnityEvent` callback these events arrive in `onUnityMessage`, as a string that starts with `@UnityEvent@`.
+
+The note about **Managed Stripping Level** above applies here as well. With Medium or High, use a class with public fields or a dictionary. Unity strips the properties of an anonymous object like `new { score = 12 }`, and you'd get an empty map.
+
+You can find examples of all of this in `Assets/FlutterUnityIntegration/Demo`, in `MessagingExample.cs` and `GameState.cs`.
+
+#### Ready-made scripts
+
+These save you from writing the same scripts for every project. Add the ones you want with **Flutter > Add to Scene** in Unity, or call for example `FlutterScenes.Create()`. They stay when another scene is loaded.
+
+| Script | What Flutter can do with it |
+|---|---|
+| `FlutterApp` | Know when Unity is ready, paused or low on memory, and set the frame rate, time scale and quality. |
+| `FlutterScenes` | Load, unload and list scenes, with progress. |
+| `FlutterPerformance` | Get the frame rate, the slowest frame and the memory use, with a warning when it gets slow. It can also show them on top of your game. |
+| `FlutterLogs` | Get the Unity log, for example to add it to your crash reports. |
+| `FlutterTouches` | Know where the user touches Unity. |
+| `FlutterAddressables` | Load and download content, see below. |
+
+``` dart
+_unityWidgetController?.callMethod('FlutterScenes', 'load', 'Level 2');
+_unityWidgetController?.callMethod('FlutterPerformance', 'start', 1);
+
+onUnityEvent: (event) {
+  if (event.source == 'FlutterScenes' && event.name == 'progress') {
+    setState(() => _progress = event.data['progress']);
+  }
+}
+```
+
+The comment at the top of each script lists its methods and events.
+
+#### Downloading content with Addressables
+
+With [Addressables](https://docs.unity3d.com/Packages/com.unity.addressables@latest) your app can download levels or models later, so the app itself stays small.
+
+1. Use **Flutter > Addressables > Set Up** in Unity. It adds the package and a group for content on your server. If you use Addressables already, it asks first and keeps the paths you've set.
+2. Right click an asset and choose **Flutter > Download This from a Server**.
+3. Set `Remote.LoadPath` to the address of your server in **Window > Asset Management > Addressables > Profiles**.
+4. Export like you always do, this also builds the content. Upload the files in `ServerData/<platform>`. If your groups build to other folders, each of those gets its own `flutter_content.json`.
+5. Use **Flutter > Add to Scene > Addressables**, and load your content from Flutter:
+
+``` dart
+_unityWidgetController?.callMethod('FlutterAddressables', 'load', 'Assets/Car.prefab');
+```
+
+In Unity you get the asset with `FlutterAddressables.Instance.Get<GameObject>("Assets/Car.prefab")` after the `loaded` event. If you'd rather download the files in Flutter, `flutter_content.json` lists them with their size and sha256, and `setCacheFolder` tells Unity where you saved them.
+
+`setCacheFolder` uses `Addressables.InternalIdTransformFunc`, and Unity only has room for one function there. If your project sets its own, for example to add a token to the url, yours stays and you call `GetCachedPath` in it:
+
+```csharp
+Addressables.InternalIdTransformFunc = location =>
+{
+    var path = FlutterAddressables.GetCachedPath(location.InternalId);
+    return path.StartsWith("http") ? path + "?token=" + token : path;
+};
+```
+
+Unity logs a warning when `setCacheFolder` finds a function that isn't its own.
+
+#### When Unity is unloaded
 
 When you unload Unity, the batcher first sends what is waiting. On web those messages arrive just after `onUnityUnloaded`. Unity 2019.4 doesn't tell scripts about an unload, so there the last messages arrive when Unity starts again. The same goes for messages that other threads send after an unload on Android.
 
@@ -873,6 +985,7 @@ class _UnityDemoScreenState extends State<UnityDemoScreen> {
  - `create()` (Use this to start unity again after `unload()`, or on web to retry after an error)
  - `isReady()`, `isLoaded()`, `isPaused()` and `inBackground()` (Ask for the current state, this never changes it)
  - `onUnityMessage(data)` (Unity to flutter binding and listener)
+ - `onUnityEvent(UnityCustomEvent event)` (Events with data that unity sends with `SendToFlutter` or `FlutterEvents`)
  - `onUnityUnloaded()` (Unity to flutter listener when unity is unloaded)
  - `onUnitySceneLoaded(String name, int buildIndex, bool isLoaded, bool isValid,)` (Unity to flutter binding and listener when new scene is loaded)
  - `onUnityError(UnityError error)` (Called when something goes wrong, for example when unity can't be started or a download fails on web)

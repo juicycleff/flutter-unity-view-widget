@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../facade_controller.dart';
+import '../helpers/custom_event.dart';
 import '../helpers/events.dart';
 import '../helpers/types.dart';
 import 'device_method.dart';
@@ -26,6 +27,11 @@ class MobileUnityWidgetController extends UnityWidgetController {
   // to wait for `onUnityCreated`. Null once that is done.
   List<void Function()>? _heldEvents = [];
   bool _disposed = false;
+
+  late final UnityMessageDispatcher _dispatcher =
+      UnityMessageDispatcher((gameObject, methodName, message) {
+    if (!_disposed) postMessage(gameObject, methodName, message);
+  });
 
   MobileUnityWidgetController._(this._unityWidgetState,
       {required this.unityId}) {
@@ -90,9 +96,13 @@ class MobileUnityWidgetController extends UnityWidgetController {
   void _connectStreams(int unityId) {
     final platform = UnityWidgetPlatform.instance;
 
-    _onUnityMessageSub = platform.onUnityMessage(unityId: unityId).listen(
-        (UnityMessageEvent e) => _deliver(
-            () => _unityWidgetState.widget.onUnityMessage?.call(e.value)));
+    _onUnityMessageSub = platform
+        .onUnityMessage(unityId: unityId)
+        .listen((UnityMessageEvent e) => _deliver(() => _dispatcher.dispatch(
+              e.value,
+              onMessage: _unityWidgetState.widget.onUnityMessage,
+              onEvent: _unityWidgetState.widget.onUnityEvent,
+            )));
 
     _onUnitySceneLoadedSub = platform
         .onUnitySceneLoaded(unityId: unityId)

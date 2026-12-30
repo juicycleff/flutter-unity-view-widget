@@ -55,6 +55,7 @@ class UnityWidget extends StatefulWidget {
     super.key,
     required this.onUnityCreated,
     this.onUnityMessage,
+    this.onUnityEvent,
     this.fullscreen = false,
     this.enablePlaceholder = false,
     this.runImmediately = false,
@@ -82,6 +83,12 @@ class UnityWidget extends StatefulWidget {
 
   ///Event fires when the [UnityWidget] gets a message from unity.
   final UnityMessageCallback? onUnityMessage;
+
+  /// Event fires for messages that Unity sends with `FlutterEvents`, or with the
+  /// `SendToFlutter` methods of a `FlutterBehaviour`.
+  ///
+  /// Without this callback, [onUnityMessage] gets them as a string.
+  final UnityEventCallback? onUnityEvent;
 
   ///Event fires when the [UnityWidget] gets a scene loaded from unity.
   final UnitySceneChangeCallback? onUnitySceneLoaded;

@@ -6,10 +6,23 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.widget.FrameLayout
 
-/** The view Flutter displays. It holds the Unity view and corrects touches on their way to Unity. */
+/** The view Flutter displays. It holds the Unity view, and corrects its size and touches. */
 @SuppressLint("ViewConstructor")
 class UnityContainerView(context: Context) : FrameLayout(context) {
     private var gestureDeviceId = -1
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        /*
+          Unity 6 adds the height of the status and navigation bar as padding to its view, unless
+          "Render outside safe area" is on in the Player Settings. That is meant for a Unity view that
+          fills the screen. Here Flutter decides where the view goes, so Unity should fill all of it.
+          Changing the padding requests a layout, so this always runs before the view is drawn.
+        */
+        for (i in 0 until childCount) {
+            getChildAt(i).setPadding(0, 0, 0, 0)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         /*

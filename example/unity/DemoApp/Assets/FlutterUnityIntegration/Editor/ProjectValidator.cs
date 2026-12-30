@@ -35,6 +35,41 @@ namespace FlutterUnityIntegration.Editor
         private List<Problem> _problems = new List<Problem>();
         private Vector2 _scroll;
 
+        private const string CheckOnPlayMenu = "Flutter/Validate When You Press Play";
+        private const string CheckOnPlayKey = "flutter-unity-widget-check-on-play";
+
+        [MenuItem(CheckOnPlayMenu, false, 402)]
+        private static void ToggleCheckOnPlay()
+        {
+            EditorPrefs.SetBool(CheckOnPlayKey, !EditorPrefs.GetBool(CheckOnPlayKey, false));
+        }
+
+        [MenuItem(CheckOnPlayMenu, true)]
+        private static bool ShowCheckOnPlay()
+        {
+            Menu.SetChecked(CheckOnPlayMenu, EditorPrefs.GetBool(CheckOnPlayKey, false));
+            return true;
+        }
+
+        [InitializeOnLoadMethod]
+        private static void Initialize()
+        {
+            EditorApplication.playModeStateChanged += change =>
+            {
+                if (change != PlayModeStateChange.ExitingEditMode || !EditorPrefs.GetBool(CheckOnPlayKey, false)) return;
+                Log(FindProblems());
+            };
+        }
+
+        private static void Log(List<Problem> problems)
+        {
+            foreach (var problem in problems)
+            {
+                if (problem.Severity == Severity.Error) Debug.LogError("[Flutter Validator] " + problem.Message);
+                else Debug.LogWarning("[Flutter Validator] " + problem.Message);
+            }
+        }
+
         [MenuItem("Flutter/Validate Project", false, 401)]
         public static void ShowWindow()
         {
@@ -45,11 +80,7 @@ namespace FlutterUnityIntegration.Editor
         public static void ValidateFromCommandLine()
         {
             var problems = FindProblems();
-            foreach (var problem in problems)
-            {
-                if (problem.Severity == Severity.Error) Debug.LogError("[Flutter Validator] " + problem.Message);
-                else Debug.LogWarning("[Flutter Validator] " + problem.Message);
-            }
+            Log(problems);
 
             var errors = problems.Count(problem => problem.Severity == Severity.Error);
             Debug.Log($"[Flutter Validator] {errors} errors, {problems.Count - errors} warnings");
@@ -65,6 +96,7 @@ namespace FlutterUnityIntegration.Editor
             CheckLocation(problems);
             CheckScenes(problems);
             CheckFlutterMethods(problems);
+            AddressablesTools.FindProblems(problems);
             if (IsInstalled(BuildTargetGroup.Android, BuildTarget.Android)) CheckAndroid(problems);
             if (IsInstalled(BuildTargetGroup.iOS, BuildTarget.iOS)) CheckIOS(problems);
             if (IsInstalled(BuildTargetGroup.WebGL, BuildTarget.WebGL)) CheckWebGL(problems);
@@ -84,7 +116,8 @@ namespace FlutterUnityIntegration.Editor
             {
                 Severity = Severity.Error,
                 Message = $"There is no Flutter project in '{GetProjectFolder("")}'. " +
-                          "The Unity project has to be in '<flutter-project>/unity/<unity-project-folder>'."
+                          "The Unity project has to be in '<flutter-project>/unity/<unity-project-folder>', " +
+                          "or you can choose the Flutter project in 'Flutter > Export Window'."
             });
         }
 
@@ -236,8 +269,7 @@ namespace FlutterUnityIntegration.Editor
 
         private static string GetProjectFolder(string platform)
         {
-            // The same location as in Build.cs.
-            return Path.GetFullPath(Path.Combine(Application.dataPath, "../../../", platform));
+            return FlutterProject.GetFolder(platform);
         }
 
         private static bool CheckProjectFolder(List<Problem> problems, string platform)
@@ -250,7 +282,7 @@ namespace FlutterUnityIntegration.Editor
                 // A Flutter project does not need to have all platforms.
                 Severity = Severity.Warning,
                 Message = $"There is no folder '{path}', so you can't export for {platform}. " +
-                          "The Unity project has to be in '<flutter-project>/unity/<unity-project-folder>'."
+                          $"The Flutter project is '{FlutterProject.Path}'."
             });
             return false;
         }

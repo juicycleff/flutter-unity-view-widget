@@ -6,13 +6,17 @@
 * [Web] Add `onUnityProgress` to `UnityWidget`, so you can show your own loading indicator.
 * Add `controller.callMethod()`, which calls C# methods that have the new `[FlutterMethod]` attribute. Unity converts the argument to the type of your parameter, and logs what went wrong if there's no such object or method.
 * Messages that you send with the new `FlutterMessageBatcher` in Unity arrive in one go, and still reach `onUnityMessage` one by one.
+* Add `onUnityEvent` to `UnityWidget`. Unity sends events with real data to it, like objects, vectors and bytes, so you don't have to parse strings. Unity can also send only what changed, and ask Flutter something that you answer with `event.reply()`.
+* `callMethod()` can send a `Uint8List`, which arrives as a `byte[]` in Unity.
+* Add ready-made Unity scripts for loading scenes, performance, logs, touches, app events and Addressables. Nothing runs until you add one.
+* Add **Flutter > Export Window** and an export from the command line to Unity. Your Unity project no longer has to be inside your Flutter project.
 * Add `controller.postMessages()` to send a list of messages with a single call to native code.
 * Add `UnityMessageBatcher`, which collects messages and sends them once per frame. No changes are needed in your Unity project.
-* [Android] The same plugin code now targets Unity 2019.4 up to Unity 6. The Unity 6 part hasn't been tested on a device yet, please report how it goes in [#967](https://github.com/juicycleff/flutter-unity-view-widget/issues/967).
+* [Android] The same plugin code now targets Unity 2019.4 up to Unity 6. Unity 6000.3 is tested on a Pixel 11 Pro with Android 17. If you use another version, please report how it goes in [#967](https://github.com/juicycleff/flutter-unity-view-widget/issues/967).
 * [Android] Add proguard rules to the plugin, so you don't have to add them to your app.
 * [Web] Implement `isReady()`, `isPaused()`, `isLoaded()`, `inBackground()` and `create()`. [#892](https://github.com/juicycleff/flutter-unity-view-widget/issues/892)
 
-The errors and progress for web, `[FlutterMethod]` and `FlutterMessageBatcher` need the updated [Unity scripts](/unitypackages/README.md#pending). For web you also have to export again.
+The errors and progress for web, and everything above that uses new Unity scripts, need [fuw-6000.1.0.unitypackage](/unitypackages/README.md). For web you also have to export again.
 
 **Fixed**
 * Messages, errors and scene events that Unity sends while Flutter is still connecting are no longer lost. They arrive after `onUnityCreated`, in order.
@@ -33,6 +37,7 @@ The errors and progress for web, `[FlutterMethod]` and `FlutterMessageBatcher` n
 * [iOS] With several widgets, only the one that shows Unity can resize it.
 * [Android] Fix a crash when Unity couldn't be created. [#984](https://github.com/juicycleff/flutter-unity-view-widget/issues/984)
 * [Android] Every widget now gets `onUnityUnloaded`, not only the one that created the player. A widget that needs Unity again before the unload is done doesn't.
+* [Android] With Unity 6, Unity now fills the whole widget. It used to leave space for the status and navigation bar, wherever the widget was on the screen.
 * [Android] All touches of a gesture now have the same device id, which fixes stuck touches with Unity's New Input System. Based on [#1057](https://github.com/juicycleff/flutter-unity-view-widget/pull/1057).
 * [Web] Messages sent before Unity has loaded now wait until it is ready.
 * [Web] `create()` after `unload()` loads Unity again, and `onUnityUnloaded` is called.

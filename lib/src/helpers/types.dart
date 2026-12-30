@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'custom_event.dart';
+
 /// A single message for a method on a Unity game object.
 class UnityMessage {
   const UnityMessage(this.gameObject, this.methodName, this.message);
@@ -9,6 +11,7 @@ class UnityMessage {
   /// [target] is the name of a `FlutterBehaviour` in Unity, by default that is
   /// the name of its game object. [argument] can be anything that [json.encode]
   /// accepts, Unity converts it to the parameter type of the method.
+  /// Use a `Uint8List` for a `byte[]` parameter.
   ///
   /// ```dart
   /// UnityMessage.method('Player', 'SetSpeed', 2.5)
@@ -20,7 +23,7 @@ class UnityMessage {
           json.encode({
             'target': target,
             'method': method,
-            'argument': argument,
+            'argument': encodeUnityArgument(argument),
           }),
         );
 
