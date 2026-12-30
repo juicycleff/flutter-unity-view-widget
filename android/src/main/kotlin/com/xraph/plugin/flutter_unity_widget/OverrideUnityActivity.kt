@@ -26,7 +26,7 @@ class OverrideUnityActivity : UnityPlayerActivity() {
     }
 
     private fun quitPlayer() {
-        mUnityPlayer?.quit()
+        UnityPlayerCompat.quit(mUnityPlayer)
     }
 
     private fun showMainActivity() {
@@ -42,7 +42,7 @@ class OverrideUnityActivity : UnityPlayerActivity() {
 
     override fun onLowMemory() {
         super.onLowMemory()
-        mUnityPlayer?.lowMemory()
+        UnityPlayerCompat.lowMemory(mUnityPlayer)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../facade_controller.dart';
+import '../helpers/custom_event.dart';
 import '../helpers/events.dart';
+import '../helpers/types.dart';
 import 'device_method.dart';
 import 'unity_widget.dart';
 import 'unity_widget_platform.dart';
@@ -18,7 +20,18 @@ class MobileUnityWidgetController extends UnityWidgetController {
   /// used for cancel the subscription
   StreamSubscription? _onUnityMessageSub,
       _onUnitySceneLoadedSub,
-      _onUnityUnloadedSub;
+      _onUnityUnloadedSub,
+      _onUnityErrorSub;
+
+  // Events that arrive before the widget has received this controller, they have
+  // to wait for `onUnityCreated`. Null once that is done.
+  List<void Function()>? _heldEvents = [];
+  bool _disposed = false;
+
+  late final UnityMessageDispatcher _dispatcher =
+      UnityMessageDispatcher((gameObject, methodName, message) {
+    if (!_disposed) postMessage(gameObject, methodName, message);
+  });
 
   MobileUnityWidgetController._(this._unityWidgetState,
       {required this.unityId}) {
@@ -30,11 +43,43 @@ class MobileUnityWidgetController extends UnityWidgetController {
   /// in [UnityWidget.onUnityCreated] callback.
   static Future<MobileUnityWidgetController> init(
       int id, MobileUnityWidgetState unityWidgetState) async {
-    await UnityWidgetPlatform.instance.init(id);
-    return MobileUnityWidgetController._(
+    // Native code sends its first events while it answers init, so listen first.
+    final controller = MobileUnityWidgetController._(
       unityWidgetState,
       unityId: id,
     );
+    try {
+      await UnityWidgetPlatform.instance.init(id);
+    } catch (_) {
+      controller.dispose();
+      rethrow;
+    }
+    return controller;
+  }
+
+  /// Mainly for internal use. Delivers the events that arrived before
+  /// [UnityWidget.onUnityCreated] was called, and every event from now on.
+  void deliverEvents() {
+    final events = _heldEvents ?? const [];
+    _heldEvents = null;
+    for (final event in events) {
+      if (_disposed) return;
+      try {
+        event();
+      } catch (error, stackTrace) {
+        // Like for a normal event, an error in a callback does not stop the next.
+        Zone.current.handleUncaughtError(error, stackTrace);
+      }
+    }
+  }
+
+  void _deliver(void Function() event) {
+    final events = _heldEvents;
+    if (events == null) {
+      event();
+    } else {
+      events.add(event);
+    }
   }
 
   @visibleForTesting
@@ -46,26 +91,31 @@ class MobileUnityWidgetController extends UnityWidgetController {
     return null;
   }
 
+  // The callbacks are looked up for every event, because a rebuild of the parent
+  // can add, change or remove them.
   void _connectStreams(int unityId) {
-    if (_unityWidgetState.widget.onUnityMessage != null) {
-      _onUnityMessageSub = UnityWidgetPlatform.instance
-          .onUnityMessage(unityId: unityId)
-          .listen((UnityMessageEvent e) =>
-              _unityWidgetState.widget.onUnityMessage!(e.value));
-    }
+    final platform = UnityWidgetPlatform.instance;
 
-    if (_unityWidgetState.widget.onUnitySceneLoaded != null) {
-      _onUnitySceneLoadedSub = UnityWidgetPlatform.instance
-          .onUnitySceneLoaded(unityId: unityId)
-          .listen((UnitySceneLoadedEvent e) =>
-              _unityWidgetState.widget.onUnitySceneLoaded!(e.value));
-    }
+    _onUnityMessageSub = platform
+        .onUnityMessage(unityId: unityId)
+        .listen((UnityMessageEvent e) => _deliver(() => _dispatcher.dispatch(
+              e.value,
+              onMessage: _unityWidgetState.widget.onUnityMessage,
+              onEvent: _unityWidgetState.widget.onUnityEvent,
+            )));
 
-    if (_unityWidgetState.widget.onUnityUnloaded != null) {
-      _onUnityUnloadedSub = UnityWidgetPlatform.instance
-          .onUnityUnloaded(unityId: unityId)
-          .listen((_) => _unityWidgetState.widget.onUnityUnloaded!());
-    }
+    _onUnitySceneLoadedSub = platform
+        .onUnitySceneLoaded(unityId: unityId)
+        .listen((UnitySceneLoadedEvent e) => _deliver(
+            () => _unityWidgetState.widget.onUnitySceneLoaded?.call(e.value)));
+
+    _onUnityUnloadedSub = platform.onUnityUnloaded(unityId: unityId).listen(
+        (_) =>
+            _deliver(() => _unityWidgetState.widget.onUnityUnloaded?.call()));
+
+    _onUnityErrorSub = platform.onUnityError(unityId: unityId).listen(
+        (UnityErrorEvent e) => _deliver(
+            () => _unityWidgetState.widget.onUnityError?.call(e.value!)));
   }
 
   /// Checks to see if unity player is ready to be used
@@ -160,6 +210,19 @@ class MobileUnityWidgetController extends UnityWidgetController {
     return null;
   }
 
+  /// Post several messages to unity with a single call to native code.
+  /// Unity receives them as separate messages, in the order of the list.
+  @override
+  Future<void>? postMessages(List<UnityMessage> messages) {
+    if (!_unityWidgetState.widget.enablePlaceholder) {
+      return UnityWidgetPlatform.instance.postMessages(
+        unityId: unityId,
+        messages: messages,
+      );
+    }
+    return null;
+  }
+
   /// Pause the unity in-game player with this method
   @override
   Future<void>? pause() {
@@ -188,8 +251,8 @@ class MobileUnityWidgetController extends UnityWidgetController {
     return null;
   }
 
-  /// Unloads unity player from th current process (Works on Android only for now)
-  /// iOS is WIP. For more information please read [Unity Docs](https://docs.unity3d.com/2020.2/Documentation/Manual/UnityasaLibrary.html)
+  /// Unloads unity player from the current process, use [create] to start it again.
+  /// For more information please read [Unity Docs](https://docs.unity3d.com/2020.2/Documentation/Manual/UnityasaLibrary.html)
   @override
   Future<void>? unload() {
     if (!_unityWidgetState.widget.enablePlaceholder) {
@@ -212,15 +275,19 @@ class MobileUnityWidgetController extends UnityWidgetController {
     _onUnityMessageSub?.cancel();
     _onUnitySceneLoadedSub?.cancel();
     _onUnityUnloadedSub?.cancel();
+    _onUnityErrorSub?.cancel();
 
     _onUnityMessageSub = null;
     _onUnitySceneLoadedSub = null;
     _onUnityUnloadedSub = null;
+    _onUnityErrorSub = null;
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _cancelSubscriptions();
+    _heldEvents?.clear();
     UnityWidgetPlatform.instance.dispose(unityId: unityId);
   }
 }

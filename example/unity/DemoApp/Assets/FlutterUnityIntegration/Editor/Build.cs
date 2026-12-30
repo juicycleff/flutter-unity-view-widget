@@ -8,10 +8,6 @@ using UnityEngine;
 using Application = UnityEngine.Application;
 using BuildResult = UnityEditor.Build.Reporting.BuildResult;
 
-// uncomment for addressables
-//using UnityEditor.AddressableAssets;
-//using UnityEditor.AddressableAssets.Settings;
-
 namespace FlutterUnityIntegration.Editor
 {
     public class Build : EditorWindow
@@ -19,14 +15,71 @@ namespace FlutterUnityIntegration.Editor
         private static readonly string ProjectPath = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
         private static readonly string APKPath = Path.Combine(ProjectPath, "Builds/" + Application.productName + ".apk");
 
-        private static readonly string AndroidExportPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android/unityLibrary"));
-        private static readonly string WindowsExportPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../windows/unityLibrary/data"));
-        private static readonly string IOSExportPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../ios/UnityLibrary"));
-        private static readonly string WebExportPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../web/UnityLibrary"));
-        private static readonly string IOSExportPluginPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../ios_xcode/UnityLibrary"));
+        private static string AndroidExportPath => FlutterProject.GetFolder("android/unityLibrary");
+        private static string WindowsExportPath => FlutterProject.GetFolder("windows/unityLibrary/data");
+        private static string IOSExportPath => FlutterProject.GetFolder("ios/UnityLibrary");
+        private static string WebExportPath => FlutterProject.GetFolder("web/UnityLibrary");
+        private static string IOSExportPluginPath => FlutterProject.GetFolder("ios_xcode/UnityLibrary");
 
         private bool _pluginMode = false;
         private static string _persistentKey = "flutter-unity-widget-pluginMode";
+
+        // Null for the scenes that are enabled in the build settings.
+        private static string[] _scenes;
+
+        /// <summary>
+        /// Exports to the Flutter project, this is what the menu, the export window and the command line use.
+        /// </summary>
+        /// <param name="target">Android, iOS or WebGL.</param>
+        /// <param name="isRelease">There is only one kind of export for WebGL.</param>
+        /// <param name="scenes">The paths of the scenes, by default those that are enabled in the build settings.</param>
+        public static void Export(BuildTarget target, bool isRelease, string[] scenes = null)
+        {
+            _scenes = scenes;
+            try
+            {
+                switch (target)
+                {
+                    case BuildTarget.Android:
+                        DoBuildAndroid(Path.Combine(APKPath, "unityLibrary"), false, isRelease);
+                        break;
+                    case BuildTarget.iOS:
+                        BuildIOS(IOSExportPath, isRelease);
+                        break;
+                    case BuildTarget.WebGL:
+                        BuildWebGL(WebExportPath);
+                        break;
+                    default:
+                        throw new ArgumentException($"Flutter can't use an export for {target}", nameof(target));
+                }
+            }
+            finally
+            {
+                _scenes = null;
+            }
+        }
+
+        /// <summary>
+        /// For a build server. Unity stops with exit code 1 when the export fails.
+        ///
+        /// Unity -batchmode -quit -projectPath path -buildTarget Android
+        ///   -executeMethod FlutterUnityIntegration.Editor.Build.ExportFromCommandLine
+        ///
+        /// These arguments are optional:
+        /// -flutterProject path: the Flutter project, when it isn't in the default location.
+        /// -flutterDevelopment: a debug export.
+        /// -flutterScenes "Assets/A.unity;Assets/B.unity": other scenes than those in the build settings.
+        /// </summary>
+        public static void ExportFromCommandLine()
+        {
+            var scenes = FlutterProject.GetArgument("-flutterScenes")?.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var scene in scenes ?? new string[0])
+            {
+                if (!File.Exists(scene)) throw new Exception($"The scene '{scene}' does not exist");
+            }
+
+            Export(EditorUserBuildSettings.activeBuildTarget, !FlutterProject.HasArgument("-flutterDevelopment"), scenes);
+        }
 
         //#region GUI Member Methods
         [MenuItem("Flutter/Export Android (Debug) %&n", false, 101)]
@@ -136,7 +189,7 @@ namespace FlutterUnityIntegration.Editor
 
             // build addressable
             ExportAddressables();
-            var report = BuildPipeline.BuildPlayer(playerOptions);
+            var report = BuildPlayer(playerOptions);
 
             if (report.summary.result != BuildResult.Succeeded)
                 throw new Exception("Build failed");
@@ -171,7 +224,7 @@ namespace FlutterUnityIntegration.Editor
             EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.WebGL, BuildTarget.WebGL);
             // build addressable
             ExportAddressables();
-            var report = BuildPipeline.BuildPlayer(playerOptions);
+            var report = BuildPlayer(playerOptions);
 
             if (report.summary.result != BuildResult.Succeeded)
                 throw new Exception("Build failed");
@@ -233,7 +286,7 @@ namespace FlutterUnityIntegration.Editor
             EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Android, BuildTarget.Android);
             // build addressable
             ExportAddressables();
-            var report = BuildPipeline.BuildPlayer(playerOptions);
+            var report = BuildPlayer(playerOptions);
 
             if (report.summary.result != BuildResult.Succeeded)
                 throw new Exception("Build failed");
@@ -246,6 +299,13 @@ namespace FlutterUnityIntegration.Editor
             {
                 Copy(sharedPath, Path.Combine(AndroidExportPath, "shared"));
             }
+
+            // Unity 6.2 requires unity.androidNdkPath and unity.androidSdkPath from gradle.properties.
+            // https://github.com/juicycleff/flutter-unity-view-widget/issues/1039
+#if UNITY_6000_2_OR_NEWER
+            // Copy gradle.properties from the Unity output to android/unityLibrary/
+            File.Copy(Path.Combine(APKPath, "gradle.properties"), Path.Combine(AndroidExportPath, "gradle.properties"), true);
+#endif
 
             // Modify build.gradle
             ModifyAndroidGradle(isPlugin);
@@ -278,6 +338,44 @@ namespace FlutterUnityIntegration.Editor
             indexHtmlText = indexHtmlText.Replace("<script>", @"
     <script>
         var mainUnityInstance;
+        var flutterUnityErrorSent = false;
+
+        // Tell Flutter that Unity can't be started, once per page load.
+        function flutterUnityError(message) {
+            console.error(message);
+            if (mainUnityInstance || flutterUnityErrorSent) return;
+            flutterUnityErrorSent = true;
+            window.parent.postMessage({
+                name: 'onUnityError',
+                data: { 'code': 'UNITY_CREATE_FAILED', 'message': String(message) },
+            }, '*');
+        }
+
+        function flutterUnityProgress(progress) {
+            window.parent.postMessage({ name: 'onUnityProgress', data: progress }, '*');
+        }
+
+        // Flutter knows with this that the page works.
+        flutterUnityProgress(0);
+
+        // The Unity loader only writes a failed download to the console.
+        const flutterUnityFetch = window.fetch;
+        window.fetch = function (resource, init) {
+            const url = String((resource && resource.url) || resource);
+            // Unity only uses HEAD to check its cache.
+            const isBuildFile = !mainUnityInstance && url.includes('Build/') && !(init && init.method == 'HEAD');
+            return flutterUnityFetch.apply(window, arguments).then(function (response) {
+                if (isBuildFile && response.status >= 400) {
+                    flutterUnityError('Failed to download ' + url + ' (HTTP ' + response.status + ')');
+                }
+                return response;
+            }, function (error) {
+                if (isBuildFile) {
+                    flutterUnityError('Failed to download ' + url + ' (' + error + ')');
+                }
+                throw error;
+            });
+        };
 
         window['handleUnityMessage'] = function (params) {
         window.parent.postMessage({
@@ -299,22 +397,50 @@ namespace FlutterUnityIntegration.Editor
         };
 
         window.parent.addEventListener('unityFlutterBiding', function (args) {
+            // This page stays registered after Flutter has replaced it.
+            if (!mainUnityInstance) return;
             const obj = JSON.parse(args.data);
             mainUnityInstance.SendMessage(obj.gameObject, obj.methodName, obj.message);
         });
 
         window.parent.addEventListener('unityFlutterBidingFnCal', function (args) {
+            if (!mainUnityInstance) return;
             mainUnityInstance.SendMessage('GameManager', 'HandleWebFnCall', args.data);
         });
         ");
 
-            indexHtmlText = indexHtmlText.Replace("canvas.style.width = \"960px\";", "canvas.style.width = \"100%\";");
-			indexHtmlText = indexHtmlText.Replace("canvas.style.height = \"600px\";", "canvas.style.height = \"100%\";");
+            // Unity 6000.7 sets the size on fullscreenContainer.
+            indexHtmlText = Regex.Replace(indexHtmlText, @"(canvas|fullscreenContainer)\.style\.(width|height) = ""\d+px"";", "$1.style.$2 = \"100%\";");
+
+            // Report loading problems and progress to Flutter.
+            indexHtmlText = indexHtmlText.Replace("alert(message);", "flutterUnityError(message);");
+            indexHtmlText = indexHtmlText.Replace("showBanner: unityShowBanner,", @"showBanner: function (message, type) {
+          if (type == 'error') flutterUnityError(message);
+          unityShowBanner(message, type);
+        },");
+            indexHtmlText = indexHtmlText.Replace("(progress) => {", @"(progress) => {
+          flutterUnityProgress(progress);");
+            // A server can also answer with another page, or a broken file.
+            indexHtmlText = indexHtmlText.Replace("script.onload = () => {", @"script.onload = () => {
+        if (typeof createUnityInstance == 'undefined') {
+          flutterUnityError(loaderUrl + ' is not a Unity loader');
+          return;
+        }");
+            indexHtmlText = indexHtmlText.Replace("document.body.appendChild(script);", @"script.onerror = () => flutterUnityError('Failed to download ' + loaderUrl);
+      document.body.appendChild(script);");
+
+            if (!indexHtmlText.Contains("}).then((unityInstance) => {"))
+            {
+                const string message = "The WebGL template is not supported, Flutter won't know when Unity is ready. Set 'Player settings > Resolution and Presentation > WebGL Template' to Default.";
+                // Nobody reads the log of a build server when the export seems to work.
+                if (Application.isBatchMode) throw new Exception(message);
+                Debug.LogError(message);
+            }
 
 			indexHtmlText = indexHtmlText.Replace("}).then((unityInstance) => {", @"
          }).then((unityInstance) => {
-           window.parent.postMessage('unityReady', '*');
            mainUnityInstance = unityInstance;
+           window.parent.postMessage('unityReady', '*');
          ");
 			File.WriteAllText(indexFile, indexHtmlText);
 
@@ -326,9 +452,11 @@ body { padding: 0; margin: 0; overflow: hidden; }
 #unity-container { position: absolute }
 #unity-container.unity-desktop { width: 100%; height: 100% }
 #unity-container.unity-mobile { width: 100%; height: 100% }
-#unity-canvas { background: #231F20 }
-.unity-mobile #unity-canvas { width: 100%; height: 100% }
+#unity-fullscreen-container { width: 100%; height: 100% }
+#unity-canvas { width: 100%; height: 100%; background: #231F20 }
 #unity-loading-bar { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: none }
+#unity-loading-container { display: none }
+#unity-loading-container #unity-loading-bar { display: block }
 #unity-logo { width: 154px; height: 130px; background: url('unity-logo-dark.png') no-repeat center }
 #unity-progress-bar-empty { width: 141px; height: 18px; margin-top: 10px; background: url('progress-bar-empty-dark.png') no-repeat center }
 #unity-progress-bar-full { width: 0%; height: 18px; margin-top: 10px; background: url('progress-bar-full-dark.png') no-repeat center }
@@ -423,7 +551,7 @@ body { padding: 0; margin: 0; overflow: hidden; }
             abortBuild = true;
             if (Application.isBatchMode)
             {
-                Debug.LogError("Incorrect iOS buildtarget, use the -buildTarget argument to set iOS");
+                throw new Exception("Incorrect iOS buildtarget, use the -buildTarget argument to set iOS");
             }
             else
             {
@@ -478,7 +606,7 @@ body { padding: 0; margin: 0; overflow: hidden; }
             // build addressable
             ExportAddressables();
 
-            var report = BuildPipeline.BuildPlayer(playerOptions);
+            var report = BuildPlayer(playerOptions);
 
             if (report.summary.result != BuildResult.Succeeded)
                 throw new Exception("Build failed");
@@ -527,6 +655,8 @@ body { padding: 0; margin: 0; overflow: hidden; }
 
         private static string[] GetEnabledScenes()
         {
+            if (_scenes != null) return _scenes;
+
             var scenes = EditorBuildSettings.scenes
                 .Where(s => s.enabled)
                 .Select(s => s.path)
@@ -535,22 +665,23 @@ body { padding: 0; margin: 0; overflow: hidden; }
             return scenes;
         }
 
-        // uncomment for addressables
-        private static void ExportAddressables() {
-            /*
-        Debug.Log("Start building player content (Addressables)");
-        Debug.Log("BuildAddressablesProcessor.PreExport start");
+        private static UnityEditor.Build.Reporting.BuildReport BuildPlayer(BuildPlayerOptions options)
+        {
+#if FLUTTER_ADDRESSABLES
+            // ExportAddressables has built the content already.
+            using (AddressablesTools.SkipContentInPlayerBuild())
+#endif
+            {
+                return BuildPipeline.BuildPlayer(options);
+            }
+        }
 
-        AddressableAssetSettings.CleanPlayerContent(
-            AddressableAssetSettingsDefaultObject.Settings.ActivePlayerDataBuilder);
-
-        AddressableAssetProfileSettings profileSettings = AddressableAssetSettingsDefaultObject.Settings.profileSettings;
-        string profileId = profileSettings.GetProfileId("Default");
-        AddressableAssetSettingsDefaultObject.Settings.activeProfileId = profileId;
-
-        AddressableAssetSettings.BuildPlayerContent();
-        Debug.Log("BuildAddressablesProcessor.PreExport done");
-        */
+        // Does nothing until you use 'Flutter > Addressables > Set Up'.
+        private static void ExportAddressables()
+        {
+#if FLUTTER_ADDRESSABLES
+            AddressablesTools.BuildContent();
+#endif
         }
 
 
@@ -559,8 +690,8 @@ body { padding: 0; margin: 0; overflow: hidden; }
         /// </summary>
         private static void SetupAndroidProject()
         {
-            var androidPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android"));
-            var androidAppPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android/app"));
+            var androidPath = FlutterProject.GetFolder("android");
+            var androidAppPath = FlutterProject.GetFolder("android/app");
             var projBuildPath = Path.Combine(androidPath, "build.gradle");
             var appBuildPath = Path.Combine(androidAppPath, "build.gradle");
             var settingsPath = Path.Combine(androidPath, "settings.gradle");
@@ -628,8 +759,8 @@ dependencies {
         // Copy of SetupAndroidProject() adapted to Kotlin DLS .gradle.kts. Generated since Flutter 3.29
         private static void SetupAndroidProjectKotlin()
         {
-            var androidPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android"));
-            var androidAppPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android/app"));
+            var androidPath = FlutterProject.GetFolder("android");
+            var androidAppPath = FlutterProject.GetFolder("android/app");
             var projBuildPath = Path.Combine(androidPath, "build.gradle.kts");
             var appBuildPath = Path.Combine(androidAppPath, "build.gradle.kts");
             var settingsPath = Path.Combine(androidPath, "settings.gradle.kts");
@@ -694,7 +825,7 @@ dependencies {
         /// </summary>
         private static void SetupAndroidProjectForPlugin()
         {
-            var androidPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android"));
+            var androidPath = FlutterProject.GetFolder("android");
             var projBuildPath = Path.Combine(androidPath, "build.gradle");
             var settingsPath = Path.Combine(androidPath, "settings.gradle");
 
@@ -733,7 +864,7 @@ project("":unityLibrary"").projectDir = file(""./unityLibrary"")
         // Copy of SetupAndroidProjectForPlugin() adapted to Kotlin DLS .gradle.kts. Generated since Flutter 3.29
         private static void SetupAndroidProjectForPluginKotlin()
         {
-            var androidPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../android"));
+            var androidPath = FlutterProject.GetFolder("android");
             var projBuildPath = Path.Combine(androidPath, "build.gradle.kts");
             var settingsPath = Path.Combine(androidPath, "settings.gradle.kts");
 
@@ -766,7 +897,7 @@ project("":unityLibrary"").projectDir = file(""./unityLibrary"")
 
         private static void SetupIOSProjectForPlugin()
         {
-            var iosRunnerPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../ios"));
+            var iosRunnerPath = FlutterProject.GetFolder("ios");
             var pubsecFile = Path.Combine(iosRunnerPath, "flutter_unity_widget.podspec");
             var pubsecText = File.ReadAllText(pubsecFile);
 
@@ -801,7 +932,7 @@ project("":unityLibrary"").projectDir = file(""./unityLibrary"")
             var buildPath = IOSExportPluginPath + "/build";
             var frameworkNameWithExt = $"{framework}.framework";
 
-            var iosRunnerPath = Path.GetFullPath(Path.Combine(ProjectPath, "../../ios/"));
+            var iosRunnerPath = FlutterProject.GetFolder("ios/");
             const string iosArchiveDir = "Release-iphoneos-archive";
             var iosArchiveFrameworkPath = $"{buildPath}/{iosArchiveDir}/Products/Library/Frameworks/{frameworkNameWithExt}";
             var dysmNameWithExt = $"{frameworkNameWithExt}.dSYM";
@@ -838,7 +969,12 @@ project("":unityLibrary"").projectDir = file(""./unityLibrary"")
             string platformPath = Path.Combine(unityLibraryPath, "../");
             if (!Directory.Exists(platformPath))
             {
-                Debug.LogError($"Could not find the Flutter project {platform} folder. Make sure the Unity project folder is located in '<flutter-project>/unity/<unity-project-folder>' .");
+                var error = $"Could not find the Flutter project {platform} folder in '{FlutterProject.Path}'. " +
+                    "Make sure the Unity project folder is located in '<flutter-project>/unity/<unity-project-folder>', " +
+                    "or choose the Flutter project in 'Flutter > Export Window'.";
+                // A build server has to notice this.
+                if (Application.isBatchMode) throw new Exception(error);
+                Debug.LogError(error);
                 Debug.Log($"-- Build: Failed --");
                 return false;
             }

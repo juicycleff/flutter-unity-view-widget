@@ -10,9 +10,11 @@ import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:stream_transform/stream_transform.dart';
 
 import '../facade_controller.dart';
+import '../helpers/custom_event.dart';
 import '../helpers/events.dart';
 import '../helpers/misc.dart';
 import '../helpers/types.dart';
+import '../helpers/unity_batch.dart';
 import 'unity_widget.dart';
 
 class UnityWebEvent {
@@ -38,12 +40,35 @@ class WebUnityWidgetController extends UnityWidgetController {
   bool unityReady = false;
   bool unityPause = true;
 
+  // The Unity page only listens once it has sent `unityReady`,
+  // what is sent before that waits here.
+  final List<void Function()> _pendingCalls = [];
+  final List<void Function()> _pendingUnloads = [];
+  Completer<bool> _ready = Completer<bool>();
+  // Set when loading failed, and after an unload.
+  bool _needsReload = false;
+  bool _unloaded = false;
+  bool _disposed = false;
+
+  late final UnityMessageDispatcher _dispatcher =
+      UnityMessageDispatcher((gameObject, methodName, message) {
+    if (!_disposed) postMessage(gameObject, methodName, message);
+  });
+
+  // Loads the Unity page again.
+  final void Function()? _reloadPage;
+
+  // Whether a message comes from the page of this widget.
+  final bool Function(web.MessageEvent event)? _isFromPage;
+
   MethodChannel? _channel;
 
   /// used for cancel the subscription
   StreamSubscription? _onUnityMessageSub,
       _onUnitySceneLoadedSub,
-      _onUnityUnloadedSub;
+      _onUnityUnloadedSub,
+      _onUnityErrorSub,
+      _onUnityProgressSub;
 
   // The controller we need to broadcast the different events coming
   // from handleMethodCall.
@@ -56,7 +81,8 @@ class WebUnityWidgetController extends UnityWidgetController {
   // Returns a filtered view of the events in the _controller, by unityId.
   Stream<UnityEvent> get _events => _unityStreamController.stream;
 
-  WebUnityWidgetController._(this._unityWidgetState) {
+  WebUnityWidgetController._(
+      this._unityWidgetState, this._reloadPage, this._isFromPage) {
     _channel = ensureChannelInitialized();
     _connectStreams();
     _registerEvents();
@@ -75,10 +101,10 @@ class WebUnityWidgetController extends UnityWidgetController {
   // /// Mainly for internal use when instantiating a [UnityWidgetController] passed
   // /// in [UnityWidget.onUnityCreated] callback.
   static Future<WebUnityWidgetController> init(
-      int id, WebUnityWidgetState unityWidgetState) async {
-    return WebUnityWidgetController._(
-      unityWidgetState,
-    );
+      int id, WebUnityWidgetState unityWidgetState,
+      {void Function()? reloadPage,
+      bool Function(web.MessageEvent event)? isFromPage}) async {
+    return WebUnityWidgetController._(unityWidgetState, reloadPage, isFromPage);
   }
 
   /// Method required for web initialization
@@ -106,7 +132,9 @@ class WebUnityWidgetController extends UnityWidgetController {
       _messageListener = ((web.Event event) {
         final JSAny? jsEvent = event.jsify();
         if (_isJsObjectOfType(jsEvent, 'MessageEvent')) {
-          final jsData = (event as web.MessageEvent).data;
+          final messageEvent = event as web.MessageEvent;
+          if (_isFromPage?.call(messageEvent) == false) return;
+          final jsData = messageEvent.data;
           String data = "";
 
           // Handle a raw JS Object [Object object] instead of a json string.
@@ -125,9 +153,7 @@ class WebUnityWidgetController extends UnityWidgetController {
 
           if (data.isNotEmpty) {
             if (data == 'unityReady') {
-              unityReady = true;
-              unityPause = false;
-              _unityStreamController.add(UnityCreatedEvent(0));
+              _onUnityReady();
               return;
             } else {
               try {
@@ -153,35 +179,95 @@ class WebUnityWidgetController extends UnityWidgetController {
     }
   }
 
+  void _onUnityReady() {
+    _needsReload = false;
+    unityReady = true;
+    unityPause = false;
+    _unityStreamController.add(UnityCreatedEvent(0));
+
+    final calls = List.of(_pendingCalls);
+    _pendingCalls.clear();
+    _pendingUnloads.clear();
+    for (final call in calls) {
+      call();
+      // It was an unload, nothing can receive the other calls.
+      if (!unityReady) break;
+    }
+
+    // Unity can still start after an error, that answer is outdated then.
+    if (_ready.isCompleted) _ready = Completer<bool>();
+    _ready.complete(unityReady);
+  }
+
+  /// Mainly for internal use. Reports that the Unity page could not be loaded.
+  void handleError(UnityError error) {
+    if (_disposed) return;
+
+    _unityStreamController.add(UnityErrorEvent(0, error));
+    if (!unityReady) {
+      _needsReload = true;
+      if (!_ready.isCompleted) _ready.complete(false);
+    }
+  }
+
+  void _whenReady(void Function() call) {
+    if (_disposed || _unloaded) return;
+
+    if (unityReady) {
+      call();
+    } else {
+      _pendingCalls.add(call);
+    }
+  }
+
+  // The callbacks are looked up for every event, because a rebuild of the parent
+  // can add, change or remove them.
   void _connectStreams() {
-    if (_unityWidgetState.widget.onUnityMessage != null) {
-      _onUnityMessageSub = _events.whereType<UnityMessageEvent>().listen(
-          (UnityMessageEvent e) =>
-              _unityWidgetState.widget.onUnityMessage!(e.value));
-    }
+    _onUnityMessageSub = _events
+        .whereType<UnityMessageEvent>()
+        .listen((UnityMessageEvent e) => _dispatcher.dispatch(
+              e.value,
+              onMessage: _unityWidgetState.widget.onUnityMessage,
+              onEvent: _unityWidgetState.widget.onUnityEvent,
+            ));
 
-    if (_unityWidgetState.widget.onUnitySceneLoaded != null) {
-      _onUnitySceneLoadedSub = _events
-          .whereType<UnitySceneLoadedEvent>()
-          .listen((UnitySceneLoadedEvent e) =>
-              _unityWidgetState.widget.onUnitySceneLoaded!(e.value));
-    }
+    _onUnitySceneLoadedSub = _events.whereType<UnitySceneLoadedEvent>().listen(
+        (UnitySceneLoadedEvent e) =>
+            _unityWidgetState.widget.onUnitySceneLoaded?.call(e.value));
 
-    if (_unityWidgetState.widget.onUnityUnloaded != null) {
-      _onUnityUnloadedSub = _events
-          .whereType<UnityLoadedEvent>()
-          .listen((_) => _unityWidgetState.widget.onUnityUnloaded!());
-    }
+    _onUnityUnloadedSub = _events
+        .whereType<UnityLoadedEvent>()
+        .listen((_) => _unityWidgetState.widget.onUnityUnloaded?.call());
+
+    _onUnityErrorSub = _events.whereType<UnityErrorEvent>().listen(
+        (UnityErrorEvent e) =>
+            _unityWidgetState.widget.onUnityError?.call(e.value!));
+
+    _onUnityProgressSub = _events.whereType<UnityProgressEvent>().listen(
+        (UnityProgressEvent e) =>
+            _unityWidgetState.widget.onUnityProgress?.call(e.value!));
   }
 
   void _processEvents(UnityWebEvent e) {
     switch (e.name) {
       case 'onUnityMessage':
-        _unityStreamController.add(UnityMessageEvent(0, e.data));
+        for (final message in unpackUnityMessage(e.data)) {
+          _unityStreamController.add(UnityMessageEvent(0, message));
+        }
         break;
       case 'onUnitySceneLoaded':
         _unityStreamController
             .add(UnitySceneLoadedEvent(0, SceneLoaded.fromMap(e.data)));
+        break;
+      case 'onUnityError':
+        handleError(UnityError.fromMap(e.data));
+        break;
+      case 'onUnityProgress':
+        final progress = e.data;
+        if (progress is num) {
+          _unityStreamController
+              .add(UnityProgressEvent(0, progress.toDouble().clamp(0.0, 1.0)));
+        }
         break;
     }
   }
@@ -218,6 +304,18 @@ class WebUnityWidgetController extends UnityWidgetController {
   }
 
   void callUnityFn({required String fnName}) {
+    void call() => _callUnityFn(fnName);
+
+    if (_isUnload(fnName) && !unityReady) _pendingUnloads.add(call);
+    _whenReady(call);
+  }
+
+  bool _isUnload(String fnName) => fnName == 'unload' || fnName == 'quit';
+
+  void _callUnityFn(String fnName) {
+    if (fnName == 'pause') unityPause = true;
+    if (fnName == 'resume') unityPause = false;
+
     if (kIsWeb) {
       final web.MessageEvent unityFlutterBidingFn = web.MessageEvent(
         'unityFlutterBidingFnCal',
@@ -227,6 +325,14 @@ class WebUnityWidgetController extends UnityWidgetController {
       );
       web.window.dispatchEvent(unityFlutterBidingFn);
     }
+
+    if (_isUnload(fnName)) {
+      unityReady = false;
+      unityPause = false;
+      _unloaded = true;
+      _needsReload = true;
+      _unityStreamController.add(UnityLoadedEvent(0));
+    }
   }
 
   void messageUnity({
@@ -234,6 +340,10 @@ class WebUnityWidgetController extends UnityWidgetController {
     required String methodName,
     required String message,
   }) {
+    _whenReady(() => _messageUnity(gameObject, methodName, message));
+  }
+
+  void _messageUnity(String gameObject, String methodName, String message) {
     if (kIsWeb) {
       final web.MessageEvent unityFlutterBiding = web.MessageEvent(
         'unityFlutterBiding',
@@ -260,6 +370,39 @@ class WebUnityWidgetController extends UnityWidgetController {
     if (frame != null && _isJsObjectOfType(jsFrame, 'HTMLIFrameElement')) {
       (frame as web.HTMLIFrameElement).focus();
     }
+  }
+
+  @override
+  Future<bool?>? isReady() async => unityReady;
+
+  @override
+  Future<bool?>? isPaused() async => unityPause;
+
+  @override
+  Future<bool?>? isLoaded() async => unityReady;
+
+  @override
+  Future<bool?>? inBackground() async => web.document.hidden;
+
+  /// The page starts Unity by itself, so this only waits until that is done.
+  /// Returns `false` if Unity can't be started, or if it is unloaded or the
+  /// widget is disposed first.
+  ///
+  /// Loads the page again after a failure or an [unload].
+  @override
+  Future<bool?>? create() {
+    // Like on iOS, this cancels an unload that still waits for Unity to start.
+    _pendingCalls.removeWhere(_pendingUnloads.contains);
+    _pendingUnloads.clear();
+
+    final reloadPage = _reloadPage;
+    if (_needsReload && !_disposed && reloadPage != null) {
+      _needsReload = false;
+      _unloaded = false;
+      _ready = Completer<bool>();
+      reloadPage();
+    }
+    return _ready.future;
   }
 
   @override
@@ -318,15 +461,22 @@ class WebUnityWidgetController extends UnityWidgetController {
     _onUnityMessageSub?.cancel();
     _onUnitySceneLoadedSub?.cancel();
     _onUnityUnloadedSub?.cancel();
+    _onUnityErrorSub?.cancel();
+    _onUnityProgressSub?.cancel();
 
     _onUnityMessageSub = null;
     _onUnitySceneLoadedSub = null;
     _onUnityUnloadedSub = null;
+    _onUnityErrorSub = null;
+    _onUnityProgressSub = null;
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _cancelSubscriptions();
+    _pendingCalls.clear();
+    if (!_ready.isCompleted) _ready.complete(false);
     if (kIsWeb) {
       web.window.removeEventListener('message', _messageListener);
     }

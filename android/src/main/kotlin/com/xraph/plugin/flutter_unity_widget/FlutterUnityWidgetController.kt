@@ -13,10 +13,9 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
-import com.unity3d.player.IUnityPlayerLifecycleEvents
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -29,35 +28,40 @@ class FlutterUnityWidgetController(
         private val id: Int,
         private val context: Context?,
         binaryMessenger: BinaryMessenger,
-        lifecycleProvider: LifecycleProvider
+        lifecycleProvider: LifecycleProvider,
+        private val options: FlutterUnityWidgetOptions = FlutterUnityWidgetOptions()
 ) :     PlatformView,
         DefaultLifecycleObserver,
         FlutterUnityWidgetOptionsSink,
         MethodCallHandler,
-        UnityEventListener,
-        IUnityPlayerLifecycleEvents {
+        UnityEventListener {
 
     //#region Members
     private val LOG_TAG = "FlutterUnityController"
     private var lifecycleProvider: LifecycleProvider = lifecycleProvider
-    private var options: FlutterUnityWidgetOptions = FlutterUnityWidgetOptions()
 
     private val methodChannel: MethodChannel
 
-    private var methodChannelResult: MethodChannel.Result? = null
-    private var view: FrameLayout
+    private val container: UnityContainerView
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var disposed: Boolean = false
     private var attached: Boolean = false
     private var loadedCallbackPending: Boolean = false
 
+    // Unity can send messages before Dart has a handler on the channel, and those would be lost.
+    // They are queued until Dart calls `unity#waitForUnity`. Only used on the main thread.
+    private var dartIsListening: Boolean = false
+    private val pendingEvents = ArrayDeque<Pair<String, Any?>>()
+
     init {
+        val viewContext = context ?: UnityPlayerUtils.activity
+                ?: throw IllegalStateException("A Unity widget needs a context or an activity")
+
         UnityPlayerUtils.controllers.add(this)
 
-        var tempContext = UnityPlayerUtils.activity as Context
-        if (context != null) tempContext = context
         // set layout view
-        view = FrameLayout(tempContext)
-        view.setBackgroundColor(Color.TRANSPARENT)
+        container = UnityContainerView(viewContext)
+        container.setBackgroundColor(Color.TRANSPARENT)
 
         // setup method channel
         methodChannel = MethodChannel(binaryMessenger, "plugin.xraph.com/unity_view_$id")
@@ -82,10 +86,7 @@ class FlutterUnityWidgetController(
 
     //#region Flutter Overrides
     override fun getView(): View {
-//        if(UnityPlayerUtils.unityPlayer == null)
-//            return UnityPlayerUtils.unityPlayer!!
-
-        return view
+        return container
     }
 
     override fun dispose() {
@@ -95,30 +96,26 @@ class FlutterUnityWidgetController(
             return
         }
 
-        detachView()
-        destroyUnityViewIfNecessary()
-
-        val lifecycle = lifecycleProvider.getLifecycle()
-        lifecycle.removeObserver(this)
-
         disposed = true
+        pendingEvents.clear()
+        detachView()
+
+        lifecycleProvider.getLifecycle()?.removeObserver(this)
     }
 
     override fun onMethodCall(methodCall: MethodCall, result: MethodChannel.Result) {
         when (methodCall.method) {
             "unity#waitForUnity" -> {
-                if (UnityPlayerUtils.unityPlayer != null) {
-                    result.success(null)
-                    return
-                }
+                // The player is created together with this controller, so there is nothing to wait for.
+                // Dart has set its handler before this call, so events can flow from here.
                 result.success(null)
-                methodChannelResult = result
+                sendPendingEvents()
             }
             "unity#createPlayer" -> {
                 invalidateFrameIfNeeded()
-                this.createPlayer()
+                val created = this.createPlayer()
                 refocusUnity()
-                result.success(null)
+                result.success(created)
             }
             "unity#isReady" -> {
                 result.success(UnityPlayerUtils.unityPlayer != null)
@@ -129,13 +126,17 @@ class FlutterUnityWidgetController(
             "unity#isPaused" -> {
                 result.success(UnityPlayerUtils.unityPaused)
             }
+            "unity#inBackground" -> {
+                val state = lifecycleProvider.getLifecycle()?.currentState
+                result.success(state == null || !state.isAtLeast(Lifecycle.State.STARTED))
+            }
             "unity#postMessage" -> {
                 invalidateFrameIfNeeded()
-                val gameObject: String = methodCall.argument<String>("gameObject").toString()
-                val methodName: String = methodCall.argument<String>("methodName").toString()
-                val message: String = methodCall.argument<String>("message").toString()
-                UnityPlayerUtils.postMessage(gameObject, methodName, message)
-                result.success(true)
+                postMessages(listOf(methodCall.arguments), result)
+            }
+            "unity#postMessages" -> {
+                invalidateFrameIfNeeded()
+                postMessages(methodCall.arguments as? List<*>, result)
             }
             "unity#pausePlayer" -> {
                 invalidateFrameIfNeeded()
@@ -167,9 +168,7 @@ class FlutterUnityWidgetController(
                 result.success(true)
             }
             "unity#quitPlayer" -> {
-                if (UnityPlayerUtils.unityPlayer != null) {
-                    UnityPlayerUtils.unityPlayer!!.destroy()
-                }
+                UnityPlayerUtils.destroyPlayer()
                 result.success(true)
             }
             else -> result.notImplemented()
@@ -197,32 +196,53 @@ class FlutterUnityWidgetController(
 
     //#region Unity Events
     override fun onMessage(message: String) {
-        Handler(Looper.getMainLooper()).post {
-            methodChannel.invokeMethod("events#onUnityMessage", message)
-        }
+        sendEvent("events#onUnityMessage", message)
     }
 
     override fun onSceneLoaded(name: String, buildIndex: Int, isLoaded: Boolean, isValid: Boolean) {
-        Handler(Looper.getMainLooper()).post {
-            val payload: MutableMap<String, Any> = HashMap()
-            payload["name"] = name
-            payload["buildIndex"] = buildIndex
-            payload["isLoaded"] = isLoaded
-            payload["isValid"] = isValid
-            methodChannel.invokeMethod("events#onUnitySceneLoaded", payload)
+        val payload: MutableMap<String, Any> = HashMap()
+        payload["name"] = name
+        payload["buildIndex"] = buildIndex
+        payload["isLoaded"] = isLoaded
+        payload["isValid"] = isValid
+        sendEvent("events#onUnitySceneLoaded", payload)
+    }
+
+    fun onUnityPlayerUnloaded() {
+        sendEvent("events#onUnityUnloaded", true)
+    }
+
+    private fun onError(code: String, error: Throwable) {
+        Log.e(LOG_TAG, code, error)
+        sendEvent("events#onUnityError", mapOf(
+                "code" to code,
+                "message" to (error.message ?: error.toString())))
+    }
+
+    /** Can be called from any thread, events reach Dart in the order of these calls. */
+    private fun sendEvent(name: String, arguments: Any?) {
+        mainHandler.post {
+            if (disposed) return@post
+
+            if (dartIsListening) {
+                methodChannel.invokeMethod(name, arguments)
+                return@post
+            }
+
+            if (pendingEvents.size >= MAX_PENDING_EVENTS) {
+                Log.w(LOG_TAG, "Too many events before Flutter was ready, dropping the oldest")
+                pendingEvents.removeFirst()
+            }
+            pendingEvents.addLast(Pair(name, arguments))
         }
     }
 
-    override fun onUnityPlayerUnloaded() {
-        Log.d(LOG_TAG, "onUnityPlayerUnloaded")
-        UnityPlayerUtils.unityLoaded = false
-        Handler(Looper.getMainLooper()).post {
-            methodChannel.invokeMethod("events#onUnityUnloaded", true)
+    private fun sendPendingEvents() {
+        dartIsListening = true
+        while (pendingEvents.isNotEmpty()) {
+            val (name, arguments) = pendingEvents.removeFirst()
+            methodChannel.invokeMethod(name, arguments)
         }
-    }
-
-    override fun onUnityPlayerQuitted() {
-        if (disposed) return
     }
 
     //#endregion
@@ -262,7 +282,7 @@ class FlutterUnityWidgetController(
 
     //#region Member Methods
     fun bootstrap() {
-        this.lifecycleProvider.getLifecycle().addObserver(this)
+        this.lifecycleProvider.getLifecycle()?.addObserver(this)
     }
 
     private fun openNativeUnity() {
@@ -276,33 +296,42 @@ class FlutterUnityWidgetController(
         }
     }
 
-    private fun destroyUnityViewIfNecessary() {
-        if (options.unloadOnDispose) {
-            UnityPlayerUtils.unload()
+    /** Returns whether Unity is running. A failure is reported to the widget's onUnityError. */
+    private fun createPlayer(): Boolean {
+        try {
+            UnityPlayerUtils.createUnityPlayer(object : OnCreateUnityViewCallback {
+                override fun onReady() {
+                    // attach unity to controller
+                    attachToView()
+                }
+            })
+            UnityPlayerUtils.keepAfterUnload(this)
+            return true
+        } catch (e: Throwable) {
+            // Missing or broken native libraries throw an Error, not an Exception.
+            onError("UNITY_CREATE_FAILED", e)
+            return false
         }
     }
 
-    private fun createPlayer() {
-        try {
-            if (UnityPlayerUtils.activity != null) {
-                UnityPlayerUtils.createUnityPlayer( this, object : OnCreateUnityViewCallback {
-                    override fun onReady() {
-                        // attach unity to controller
-                        attachToView()
+    private fun postMessages(messages: List<*>?, result: MethodChannel.Result) {
+        var invalid = 0
+        for (item in messages.orEmpty()) {
+            val message = item as? Map<*, *>
+            val gameObject = message?.get("gameObject") as? String
+            val methodName = message?.get("methodName") as? String
+            val text = message?.get("message") as? String
+            if (gameObject == null || methodName == null || text == null) {
+                invalid++
+            } else {
+                UnityPlayerUtils.postMessage(gameObject, methodName, text)
+            }
+        }
 
-                        if (methodChannelResult != null) {
-                            methodChannelResult!!.success(true)
-                            methodChannelResult = null
-                        }
-                    }
-                })
-            }
-        } catch (e: Exception) {
-            if (methodChannelResult != null) {
-                methodChannelResult!!.error("FLUTTER_UNITY_WIDGET", e.message, e)
-                methodChannelResult!!.success(false)
-                methodChannelResult = null
-            }
+        if (messages == null || invalid > 0) {
+            result.error("INVALID_MESSAGE", "$invalid messages have no gameObject, methodName or message", null)
+        } else {
+            result.success(true)
         }
     }
 
@@ -326,24 +355,29 @@ class FlutterUnityWidgetController(
     private fun detachView() {
         UnityPlayerUtils.controllers.remove(this)
         methodChannel.setMethodCallHandler(null)
-        UnityPlayerUtils.removePlayer(this)
+
+        // Other widgets share the same player, so only the last one may unload it.
+        // Unity unloads from its own loop, which does not run while it is paused.
+        val unload = options.unloadOnDispose && UnityPlayerUtils.controllers.isEmpty()
+        if (unload) {
+            UnityPlayerUtils.resume()
+            UnityPlayerUtils.unload()
+        }
+        UnityPlayerUtils.removePlayer(this, pausePlayer = !unload)
     }
 
-
     private fun attachToView() {
-        if (UnityPlayerUtils.unityPlayer == null) return
+        val unityView = UnityPlayerUtils.unityView ?: return
         Log.d(LOG_TAG, "Attaching unity to view")
 
-        if (UnityPlayerUtils.unityPlayer!!.parent != null) {
-            (UnityPlayerUtils.unityPlayer!!.parent as ViewGroup).removeView(UnityPlayerUtils.unityPlayer)
-        }
+        (unityView.parent as? ViewGroup)?.removeView(unityView)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            UnityPlayerUtils.unityPlayer!!.z = -1f
+            unityView.z = -1f
         }
 
         // add unity to view
-        UnityPlayerUtils.addUnityViewToGroup(view)
+        UnityPlayerUtils.addUnityViewToGroup(container)
         UnityPlayerUtils.focus()
         attached = true
     }
@@ -356,13 +390,12 @@ class FlutterUnityWidgetController(
     }
 
     fun reattachToView() {
-        if (UnityPlayerUtils.unityPlayer!!.parent != view) {
+        val unityView = UnityPlayerUtils.unityView ?: return
+        if (unityView.parent != container) {
             this.attachToView()
-            Handler(Looper.getMainLooper()).post {
-                methodChannel.invokeMethod("events#onViewReattached", null)
-            }
+            sendEvent("events#onViewReattached", null)
         }
-        view.requestLayout()
+        container.requestLayout()
     }
 
     /// Reference solution to Google Maps implementation
@@ -375,7 +408,7 @@ class FlutterUnityWidgetController(
         loadedCallbackPending = false
         postFrameCallback {
             postFrameCallback {
-                view.invalidate()
+                container.invalidate()
             }
         }
     }
@@ -385,4 +418,9 @@ class FlutterUnityWidgetController(
                 .postFrameCallback { f.run() }
     }
     //#endregion
+
+    companion object {
+        /** Events held back for a Dart side that is not listening yet. */
+        private const val MAX_PENDING_EVENTS = 500
+    }
 }

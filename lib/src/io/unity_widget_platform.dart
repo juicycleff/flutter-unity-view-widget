@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 import '../helpers/events.dart';
+import '../helpers/types.dart';
 import 'device_method.dart';
 
 abstract class UnityWidgetPlatform extends PlatformInterface {
@@ -70,6 +71,19 @@ abstract class UnityWidgetPlatform extends PlatformInterface {
     throw UnimplementedError('postJsonMessage() has not been implemented.');
   }
 
+  Future<void> postMessages(
+      {required int unityId, required List<UnityMessage> messages}) async {
+    await Future.wait([
+      for (final message in messages)
+        postMessage(
+          unityId: unityId,
+          gameObject: message.gameObject,
+          methodName: message.methodName,
+          message: message.message,
+        ),
+    ]);
+  }
+
   Future<void> pausePlayer({required int unityId}) async {
     throw UnimplementedError('pausePlayer() has not been implemented.');
   }
@@ -105,6 +119,11 @@ abstract class UnityWidgetPlatform extends PlatformInterface {
 
   Stream<UnitySceneLoadedEvent> onUnitySceneLoaded({required int unityId}) {
     throw UnimplementedError('onUnitySceneLoaded() has not been implemented.');
+  }
+
+  /// Platforms that don't report errors can leave this as it is.
+  Stream<UnityErrorEvent> onUnityError({required int unityId}) {
+    return const Stream.empty();
   }
 
   /// Dispose of whatever resources the `unityId` is holding on to.

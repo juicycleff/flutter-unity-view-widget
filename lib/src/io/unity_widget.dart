@@ -55,12 +55,15 @@ class UnityWidget extends StatefulWidget {
     super.key,
     required this.onUnityCreated,
     this.onUnityMessage,
+    this.onUnityEvent,
     this.fullscreen = false,
     this.enablePlaceholder = false,
     this.runImmediately = false,
     this.unloadOnDispose = false,
     this.printSetupLog = true,
     this.onUnityUnloaded,
+    this.onUnityError,
+    this.onUnityProgress,
     this.gestureRecognizers,
     this.placeholder,
     this.useAndroidViewSurface = false,
@@ -81,11 +84,24 @@ class UnityWidget extends StatefulWidget {
   ///Event fires when the [UnityWidget] gets a message from unity.
   final UnityMessageCallback? onUnityMessage;
 
+  /// Event fires for messages that Unity sends with `FlutterEvents`, or with the
+  /// `SendToFlutter` methods of a `FlutterBehaviour`.
+  ///
+  /// Without this callback, [onUnityMessage] gets them as a string.
+  final UnityEventCallback? onUnityEvent;
+
   ///Event fires when the [UnityWidget] gets a scene loaded from unity.
   final UnitySceneChangeCallback? onUnitySceneLoaded;
 
   ///Event fires when the [UnityWidget] unity player gets unloaded.
   final UnityUnloadCallback? onUnityUnloaded;
+
+  /// Event fires when something goes wrong, for example when Unity can't be
+  /// started. [onUnityCreated] is still called in that case.
+  final UnityErrorCallback? onUnityError;
+
+  /// Event fires while Unity is loading, with a value from 0 to 1. (Web only)
+  final UnityProgressCallback? onUnityProgress;
 
   final Set<Factory<OneSequenceGestureRecognizer>>? gestureRecognizers;
 
@@ -101,7 +117,8 @@ class UnityWidget extends StatefulWidget {
   /// This flag tells android to load unity as the flutter app starts (Android only)
   final bool runImmediately;
 
-  /// This flag tells android to unload unity whenever widget is disposed
+  /// This flag tells Android and iOS to unload unity when the last [UnityWidget]
+  /// is disposed
   final bool unloadOnDispose;
 
   /// This flag enables placeholder widget
@@ -132,7 +149,10 @@ class UnityWidget extends StatefulWidget {
 class _UnityWidgetState extends State<UnityWidget> {
   late int _unityId;
 
-  UnityWidgetController? _controller;
+  MobileUnityWidgetController? _controller;
+
+  // The native view of this widget, null while there is none.
+  int? _viewId;
 
   @override
   void initState() {
@@ -142,6 +162,17 @@ class _UnityWidgetState extends State<UnityWidget> {
       _unityId = _nextUnityCreationId++;
     } else {
       _unityId = 0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(UnityWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enablePlaceholder && !oldWidget.enablePlaceholder) {
+      // The placeholder takes the place of the native view.
+      _viewId = null;
+      _controller?.dispose();
+      _controller = null;
     }
   }
 
@@ -188,9 +219,30 @@ class _UnityWidgetState extends State<UnityWidget> {
   }
 
   Future<void> _onPlatformViewCreated(int id) async {
-    final controller = await MobileUnityWidgetController.init(id, this);
+    if (!mounted || widget.enablePlaceholder) return;
+
+    _viewId = id;
+    final MobileUnityWidgetController controller;
+    try {
+      controller = await MobileUnityWidgetController.init(id, this);
+    } catch (_) {
+      // The native view can already be gone, that is not a problem.
+      if (mounted && _viewId == id) rethrow;
+      return;
+    }
+
+    if (!mounted || _viewId != id) {
+      // The view was removed while Unity was starting.
+      controller.dispose();
+      return;
+    }
+
     _controller = controller;
-    widget.onUnityCreated(controller);
+    try {
+      widget.onUnityCreated(controller);
+    } finally {
+      controller.deliverEvents();
+    }
 
     if (widget.printSetupLog) {
       log('*********************************************');

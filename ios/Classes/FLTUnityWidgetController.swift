@@ -10,12 +10,25 @@ import UnityFramework
 
 // Defines unity controllable from Flutter.
 public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPlatformView {
+    /// Events held back for a Dart side that is not listening yet. When full, the oldest is dropped.
+    private static let maxPendingEvents = 500
+
     private var _rootView: FLTUnityView
     private var viewId: Int64 = 0
     private var channel: FlutterMethodChannel?
     private weak var registrar: (NSObjectProtocol & FlutterPluginRegistrar)?
-    
+
     private var _disposed = false
+    private let _unloadOnDispose: Bool
+
+    // Unity can send messages before Dart has a handler on the channel, and those would be lost.
+    // They are queued until Dart calls `unity#waitForUnity`.
+    private var _dartIsListening = false
+    private var _pendingEvents: [(name: String, arguments: Any?)] = []
+
+    // The reply to `unity#waitForUnity`, held until Unity has started or failed to start.
+    private var _creationFinished = false
+    private var _waitForUnityResults: [FlutterResult] = []
 
     init(
         frame: CGRect,
@@ -24,6 +37,7 @@ public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPla
         registrar: NSObjectProtocol & FlutterPluginRegistrar
     ) {
         self._rootView = FLTUnityView(frame: frame)
+        self._unloadOnDispose = (args as? [String: Any])?["unloadOnDispose"] as? Bool ?? false
         super.init()
 
         globalControllers.append(self)
@@ -37,43 +51,57 @@ public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPla
         self.attachView()
     }
 
-    func methodHandler(_ call: FlutterMethodCall, result: FlutterResult) {
-        if call.method == "unity#dispose" {
+    func methodHandler(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "unity#dispose":
             self.dispose()
             result(nil)
-        } else {
-            self.reattachView()
-            if call.method == "unity#isReady" {
-                result(GetUnityPlayerUtils().unityIsInitiallized())
-            } else if call.method == "unity#isLoaded" {
-                let _isUnloaded = GetUnityPlayerUtils().isUnityLoaded()
-                result(_isUnloaded)
-            } else if call.method == "unity#createUnityPlayer" {
-                startUnityIfNeeded()
-                result(nil)
-            } else if call.method == "unity#isPaused" {
-                let _isPaused = GetUnityPlayerUtils().isUnityPaused()
-                result(_isPaused)
-            } else if call.method == "unity#pausePlayer" {
-                GetUnityPlayerUtils().pause()
-                result(nil)
-            } else if call.method == "unity#postMessage" {
-                self.postMessage(call: call, result: result)
-                result(nil)
-            } else if call.method == "unity#resumePlayer" {
-                GetUnityPlayerUtils().resume()
-                result(nil)
-            } else if call.method == "unity#unloadPlayer" {
-                GetUnityPlayerUtils().unload()
-                result(nil)
-            } else if call.method == "unity#quitPlayer" {
-                GetUnityPlayerUtils().quit()
-                result(nil)
-            } else if call.method == "unity#waitForUnity" {
-                result(nil)
-            } else {
-                result(FlutterMethodNotImplemented)
+        case "unity#waitForUnity":
+            self.waitForUnity(result: result)
+
+        // State queries. These must not reattach, resume or start Unity.
+        case "unity#isReady":
+            result(GetUnityPlayerUtils().isUnityReady())
+        case "unity#isLoaded":
+            result(GetUnityPlayerUtils().isUnityLoaded())
+        case "unity#isPaused":
+            result(GetUnityPlayerUtils().isUnityPaused())
+        case "unity#inBackground":
+            result(UIApplication.shared.applicationState == .background)
+
+        // Dart calls this `unity#createPlayer`, the second name is kept for older callers.
+        case "unity#createPlayer", "unity#createUnityPlayer":
+            self.attachView { error in
+                // Unity can be unloaded again while it is starting.
+                result(error == nil && !GetUnityPlayerUtils().isUnityUnloading())
             }
+        case "unity#pausePlayer":
+            self.reattachView()
+            GetUnityPlayerUtils().pause()
+            result(nil)
+        case "unity#resumePlayer":
+            if GetUnityPlayerUtils().isUnityReady() {
+                self.reattachView()
+                GetUnityPlayerUtils().resume()
+            } else {
+                // Unity was unloaded, or is about to be. Starting it again also resumes it.
+                self.attachView()
+            }
+            result(nil)
+        case "unity#postMessage":
+            self.reattachView()
+            self.postMessage(call: call, result: result)
+        case "unity#postMessages":
+            self.reattachView()
+            self.postMessages(call: call, result: result)
+        case "unity#unloadPlayer":
+            GetUnityPlayerUtils().unload()
+            result(nil)
+        case "unity#quitPlayer":
+            GetUnityPlayerUtils().quit()
+            result(nil)
+        default:
+            result(FlutterMethodNotImplemented)
         }
     }
 
@@ -85,37 +113,49 @@ public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPla
         return _rootView;
     }
 
-    private func startUnityIfNeeded() {
-        GetUnityPlayerUtils().createPlayer(completed: { [self] (view: UIView?) in
-
+    /// Starts Unity if needed and moves its view into this widget.
+    func attachView(completed: ((_ error: String?) -> Void)? = nil) {
+        GetUnityPlayerUtils().createPlayer(completed: { [weak self] error in
+            if let self = self, !self._disposed {
+                if let error = error {
+                    self.handleError(code: "UNITY_CREATE_FAILED", message: error)
+                } else {
+                    self.addUnityView()
+                    GetUnityPlayerUtils().resume()
+                }
+                self.finishCreation()
+            }
+            completed?(error)
         })
     }
 
-    func attachView() {
-        startUnityIfNeeded()
+    private func addUnityView() {
+        guard let unityView = GetUnityPlayerUtils().ufw?.appController()?.rootView else {
+            return
+        }
 
-        let unityView = GetUnityPlayerUtils().ufw?.appController()?.rootView
-        if let superview = unityView?.superview {
-            unityView?.removeFromSuperview()
+        if let superview = unityView.superview {
+            unityView.removeFromSuperview()
             superview.layoutIfNeeded()
         }
 
-        if let unityView = unityView {
-            _rootView.addSubview(unityView)
-            _rootView.layoutIfNeeded()
-            self.channel?.invokeMethod("events#onViewReattached", arguments: "")
-        }
-        GetUnityPlayerUtils().resume()
+        _rootView.addSubview(unityView)
+        _rootView.setNeedsLayout()
+        _rootView.layoutIfNeeded()
+        self.sendEvent("events#onViewReattached", arguments: "")
     }
 
+    /// Takes the Unity view back if another widget has it. Never starts Unity,
+    /// and leaves a paused player paused.
     func reattachView() {
-        let unityView = GetUnityPlayerUtils().ufw?.appController()?.rootView
-        let superview = unityView?.superview
-        if superview != _rootView {
-            attachView()
+        guard GetUnityPlayerUtils().isUnityReady(),
+              let unityView = GetUnityPlayerUtils().ufw?.appController()?.rootView else {
+            return
         }
 
-        GetUnityPlayerUtils().resume()
+        if unityView.superview != _rootView {
+            addUnityView()
+        }
     }
 
     func removeViewIfNeeded() {
@@ -127,12 +167,10 @@ public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPla
         if _rootView == unityView?.superview {
             if globalControllers.isEmpty {
                 unityView?.removeFromSuperview()
-                unityView?.superview?.layoutIfNeeded()
             } else {
                 globalControllers.last?.reattachView()
             }
         }
-        GetUnityPlayerUtils().resume()
     }
 
     func dispose() {
@@ -146,37 +184,132 @@ public class FLTUnityWidgetController: NSObject, FLTUnityOptionsSink, FlutterPla
 
         channel?.setMethodCallHandler(nil)
         removeViewIfNeeded()
-        
+
         _disposed = true
+        _pendingEvents.removeAll()
+        finishCreation()
+
+        // Other widgets share the same player, so only the last one may unload it.
+        if _unloadOnDispose && globalControllers.isEmpty {
+            GetUnityPlayerUtils().unload()
+        }
     }
-    
-    /// Handles messages from unity in the current view
-    func handleMessage(message: String) {
-        self.channel?.invokeMethod("events#onUnityMessage", arguments: message)
+
+    // MARK: - Events to Flutter
+
+    private func waitForUnity(result: @escaping FlutterResult) {
+        _waitForUnityResults.append(result)
+        if _creationFinished {
+            finishCreation()
+        }
     }
-    
-    
-    /// Handles scene changed event from unity in the current view
-    func handleSceneChangeEvent(info: Dictionary<String, Any>) {
-        self.channel?.invokeMethod("events#onUnitySceneLoaded", arguments: info)
-    }
-    
-    /// Post messages to unity from flutter
-    func postMessage(call: FlutterMethodCall, result: FlutterResult) {
-        guard let args = call.arguments else {
-            result("iOS could not recognize flutter arguments in method: (postMessage)")
+
+    private func finishCreation() {
+        _creationFinished = true
+        if _waitForUnityResults.isEmpty {
             return
         }
 
-        if let myArgs = args as? [String: Any],
-           let gObj = myArgs["gameObject"] as? String,
-           let method = myArgs["methodName"] as? String,
-           let message = myArgs["message"] as? String {
-            GetUnityPlayerUtils().postMessageToUnity(gameObject: gObj, unityMethodName: method, unityMessage: message)
+        let results = _waitForUnityResults
+        _waitForUnityResults.removeAll()
+        for result in results {
+            result(nil)
+        }
+
+        // Dart sets its handler before calling `unity#waitForUnity`, so events can flow from here.
+        _dartIsListening = true
+        let events = _pendingEvents
+        _pendingEvents.removeAll()
+        for event in events {
+            channel?.invokeMethod(event.name, arguments: event.arguments)
+        }
+    }
+
+    /// Must be called on the main thread.
+    private func sendEvent(_ name: String, arguments: Any?) {
+        if _disposed {
+            return
+        }
+
+        if _dartIsListening {
+            channel?.invokeMethod(name, arguments: arguments)
+            return
+        }
+
+        if _pendingEvents.count >= FLTUnityWidgetController.maxPendingEvents {
+            NSLog("flutter_unity_widget: too many events before Flutter was ready, dropping the oldest")
+            _pendingEvents.removeFirst()
+        }
+        _pendingEvents.append((name: name, arguments: arguments))
+    }
+
+    /// Handles messages from unity in the current view
+    func handleMessage(message: String) {
+        self.sendEvent("events#onUnityMessage", arguments: message)
+    }
+
+    /// Handles scene changed event from unity in the current view
+    func handleSceneChangeEvent(info: Dictionary<String, Any>) {
+        self.sendEvent("events#onUnitySceneLoaded", arguments: info)
+    }
+
+    /// Handles unity being unloaded
+    func handleUnloaded() {
+        // A widget that waits for Unity to start again has nothing to do with this unload.
+        if !_creationFinished {
+            return
+        }
+        self.sendEvent("events#onUnityUnloaded", arguments: true)
+    }
+
+    /// Reports a failure to the widget's `onUnityError`
+    func handleError(code: String, message: String) {
+        NSLog("flutter_unity_widget: \(code) \(message)")
+        self.sendEvent("events#onUnityError", arguments: ["code": code, "message": message])
+    }
+
+    // MARK: - Messages to Unity
+
+    private func postMessage(arguments: Any?) -> Bool {
+        guard let args = arguments as? [String: Any],
+              let gObj = args["gameObject"] as? String,
+              let method = args["methodName"] as? String,
+              let message = args["message"] as? String else {
+            return false
+        }
+
+        GetUnityPlayerUtils().postMessageToUnity(gameObject: gObj, unityMethodName: method, unityMessage: message)
+        return true
+    }
+
+    /// Post messages to unity from flutter
+    func postMessage(call: FlutterMethodCall, result: FlutterResult) {
+        if postMessage(arguments: call.arguments) {
             result(nil)
         } else {
             result(FlutterError(code: "-1", message: "iOS could not extract " +
                    "flutter arguments in method: (postMessage)", details: nil))
+        }
+    }
+
+    /// Post a list of messages to unity, in order, from a single flutter call
+    func postMessages(call: FlutterMethodCall, result: FlutterResult) {
+        guard let messages = call.arguments as? [Any] else {
+            result(FlutterError(code: "-1", message: "iOS could not extract " +
+                   "flutter arguments in method: (postMessages)", details: nil))
+            return
+        }
+
+        var invalid = 0
+        for message in messages where !postMessage(arguments: message) {
+            invalid += 1
+        }
+
+        if invalid == 0 {
+            result(nil)
+        } else {
+            result(FlutterError(code: "-1", message: "iOS could not extract \(invalid) of " +
+                   "\(messages.count) messages in method: (postMessages)", details: nil))
         }
     }
 }
