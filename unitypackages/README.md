@@ -4,6 +4,8 @@ Documentation of the unitypackage for `flutter_unity_widget`.
 These packages are generated from the `FlutterUnityIntegration`folder in the example project.
 Using the files from the example project ensures you have the latest version.
 
+They contain third-party code, see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for the notices.
+
 
 ### Which one do I pick?
 Try the newest one first.

@@ -51,6 +51,8 @@ This plugin expects you to atleast know how to use Unity Engine. If you have iss
 Moving forward, versioning of the package will change to match unity releases after proper test. Mind you this does not mean the package
 is not compatible with other versions, it just mean it's been tested to work with a unity version.
 
+Parts of the Android, iOS and Unity code were adapted from [react-native-unity-view](https://github.com/f111fei/react-native-unity-view) and its demo project by xzper, and the Xcode export script is based on [swift-unity](https://github.com/jiulongw/swift-unity) by Jiulong Wang; you can read their notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Installation
 
 This plugin requires Flutter >= 3.16.0.
